@@ -226,6 +226,10 @@ class CameraWorker(threading.Thread):
 	FRESH_MAX = 0.160          # s: a fresh app answers within this from a client on the same network
 	WARN_DELAY = 0.100         # s above the camera's own baseline: warn
 	CRITICAL_DELAY = 0.250     # s above it: relaunch the app before the next take
+	# ... once it has lasted this long. The slowdown that drops frames builds over hours and
+	# never clears by itself; a phone being handled or a busy Wi-Fi gives spikes of a few
+	# minutes that do (seen on an iPhone 15 Pro: 30 -> 289 ms for 5 minutes, then back).
+	CRITICAL_AFTER = 180.0
 	BACK_OFF = 5.0             # s without requests of the worker's own after one went unanswered
 	WB_RESTORE_EVERY = 3.0     # s between two restores of a held white balance
 	FOCUS_RESTORE_EVERY = 0.3  # s between two restores of a locked focus
@@ -320,12 +324,14 @@ class CameraWorker(threading.Thread):
 		self._last_ping = 0.0
 		self._timings = collections.deque(maxlen=self.HEALTH_WINDOW)
 		self._baseline = None
+		self._slow_since = None        # when answers went past CRITICAL_DELAY, while they stay there
 		self._requests = 0
 		self._hold_check = set()       # holds to compare with the camera at the next tick
 		self._hold_after = {'wb': 0.0, 'focus': 0.0}
 		self._reread_at = {}           # path -> when it was last re-read after an event we could not use
 		self._was_recording = False
 		self._rec_started = 0.0        # when the current recording began (ours or started on the phone)
+		self._rec_ours = False         # the current recording was started by a REC of ours
 		self._rec_expected = None      # True/False while a REC/STOP of ours waits for the camera's event
 		self._rec_reported = None      # what the camera last said
 		self._rec_confirm = threading.Event()
@@ -759,7 +765,13 @@ class CameraWorker(threading.Thread):
 			median = sorted(self._timings)[len(self._timings) // 2]
 			self._baseline = min(median, self._baseline if self._baseline is not None else median, self.FRESH_MAX)
 			delay = median - self._baseline
-			health = 'critical' if delay >= self.CRITICAL_DELAY else 'warn' if delay >= self.WARN_DELAY else 'ok'
+			now = time.monotonic()
+			if delay >= self.CRITICAL_DELAY:
+				self._slow_since = self._slow_since or now
+			else:
+				self._slow_since = None
+			lasting = self._slow_since is not None and now - self._slow_since >= self.CRITICAL_AFTER
+			health = 'critical' if lasting else 'warn' if delay >= self.WARN_DELAY else 'ok'
 			was = self.state['health']
 			upd.update(answerMs=round(median * 1000), baselineMs=round(self._baseline * 1000),
 					   delayMs=round(delay * 1000), health=health, answerTime=time.time())
@@ -944,7 +956,7 @@ class CameraWorker(threading.Thread):
 
 	def _on_record(self, rec):
 		"""The camera says it is, or is not, recording (an event, or a read)."""
-		stopped = False
+		stopped = phone_take = False
 		with self.manager.lock:
 			s = self.state
 			prev, now = s['recording'], time.time()
@@ -954,6 +966,7 @@ class CameraWorker(threading.Thread):
 			if rec and not prev:
 				if self._rec_expected is not True:
 					self._rec_started = now   # started on the phone
+					self._rec_ours = False
 				s['recording'] = True
 			elif prev and not rec:
 				if self._rec_expected is False or time.monotonic() < self._expect_stop_until:
@@ -962,11 +975,16 @@ class CameraWorker(threading.Thread):
 					pass   # the camera is still opening its file (1.2 s on an SSD); looked at again after the grace
 				else:
 					s['recording'] = False
-					stopped = True
+					# A take started on the phone is stopped there too: only a take of ours
+					# that ends without our STOP is the camera (or someone) stopping it.
+					stopped = self._rec_ours
+					phone_take = not self._rec_ours
 			s['lastSeen'] = now
 			tc = s.get('timecode')
 		if stopped:
 			self._camera_stopped(tc)
+		elif phone_take:
+			self.manager._log('{}: recording stopped on the phone{}'.format(self._label(), ' at tc ' + tc if tc else ''))
 
 	def _shutter_option_labels(self, mode):
 		opts = self._shutter_options or {}
@@ -1728,6 +1746,7 @@ class CameraWorker(threading.Thread):
 				self._rec_expected = recording
 				if recording:
 					self._rec_started = time.time()
+					self._rec_ours = True
 					self.state['stopAlert'] = None
 				else:
 					self._expect_stop_until = time.monotonic() + 10

@@ -125,9 +125,10 @@ camera's row, writes an `ALERT` line in the log (and in the events file, with
 panel is in the background (`--no-notifications` turns that off). No sound is
 played.
 
-- **Stopped by the camera.** A camera that was recording reports that it is not,
-  and LUCam did not send the STOP: the camera, or someone at the phone, ended the
-  clip. The line gives the time, the timecode and how long the clip had run, and
+- **Stopped by the camera.** A recording started from the panel ends, and LUCam
+  did not send the STOP: the camera, or someone at the phone, ended the clip. (A
+  take started on the phone is expected to be stopped there: its end is only
+  logged.) The line gives the time, the timecode and how long the clip had run, and
   stays until the next REC. With the Blackmagic Camera app's dropped-frames option
   set to stop recording, this is a live dropped-frame alarm for every camera on the
   panel: the clip is lost from that moment, but you know at once, which camera,
@@ -140,10 +141,11 @@ played.
   for 10 seconds because the channel cannot be opened. This is the situation
   that slows the app (see [How it talks to the phones](#how-it-talks-to-the-phones)).
   Press ↻; if it stays, stop the controller.
-- **App slow.** The phone takes 250 ms longer to answer than a fresh app. An app
-  in that state drops frames while recording, and only quitting and relaunching
-  Blackmagic Camera on the phone clears it. The line stays while it lasts. From
-  100 ms the answer time under the camera's name turns amber.
+- **App slow.** The phone has taken 250 ms longer to answer than a fresh app for
+  3 minutes. An app in that state drops frames while recording, and only quitting
+  and relaunching Blackmagic Camera on the phone clears it. The line stays while
+  it lasts. From 100 ms the answer time under the camera's name turns amber, and
+  shorter slow spells (a phone being handled, a busy Wi-Fi) only show as that.
 
 ### Dumping every camera's settings
 

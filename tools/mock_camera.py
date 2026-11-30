@@ -308,6 +308,8 @@ def make_handler(cam, verbose):
 							state[k] = v
 				elif what == 'stop':
 					cam.set_recording(False)
+				elif what == 'start':   # REC pressed on the phone
+					cam.set_recording(True)
 				elif what == 'delay':
 					cam.delay = float(body.get('ms', 0)) / 1000.0
 				elif what == 'deaf':

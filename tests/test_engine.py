@@ -175,6 +175,18 @@ class EngineTest(unittest.TestCase):
 		self.assertFalse(r.state()['recording'])
 		self.assertIn('ALERT', r.log())
 
+	def test_a_take_started_and_stopped_on_the_phone_is_not_an_alarm(self):
+		r = self.rig()
+		r.mock('POST', 'start')
+		self.assertTrue(wait(lambda: r.state()['recording']))
+		time.sleep(0.5)
+		r.mock('POST', 'stop')
+		self.assertTrue(wait(lambda: not r.state()['recording']))
+		time.sleep(0.5)
+		self.assertIsNone(r.state()['stopAlert'])
+		self.assertNotIn('ALERT', r.log())
+		self.assertIn('recording stopped on the phone', r.log())
+
 	def test_a_stop_within_the_grace_after_rec_is_not_missed(self):
 		r = self.rig(REC_GRACE=1.0)
 		r.manager.record([r.id], True)
@@ -241,12 +253,26 @@ class EngineTest(unittest.TestCase):
 		self.assertEqual(after['withoutListener'], 0)
 
 	def test_slow_answers_raise_the_alarm(self):
-		r = self.rig(HEALTH_INTERVAL=0.2)
+		r = self.rig(HEALTH_INTERVAL=0.2, CRITICAL_AFTER=1.5)
 		self.assertEqual(r.state()['health'], 'ok')
 		r.mock('POST', 'delay', {'ms': 300})
+		# a warning first; the alarm once the slowness has lasted
+		self.assertTrue(wait(lambda: r.state()['health'] == 'warn', 8), r.state())
+		self.assertNotIn('APP SLOW', r.log())
 		self.assertTrue(wait(lambda: r.state()['health'] == 'critical', 8), r.state())
 		self.assertIn('APP SLOW', r.log())
 		self.assertGreaterEqual(r.state()['delayMs'], 250)
+
+	def test_a_short_slow_spell_is_only_a_warning(self):
+		# a phone being handled, a busy Wi-Fi: slow for a moment, then back by itself
+		r = self.rig(HEALTH_INTERVAL=0.2, CRITICAL_AFTER=60)
+		r.mock('POST', 'delay', {'ms': 300})
+		self.assertTrue(wait(lambda: r.state()['health'] == 'warn', 8), r.state())
+		time.sleep(2)
+		self.assertEqual(r.state()['health'], 'warn')
+		r.mock('POST', 'delay', {'ms': 0})
+		self.assertTrue(wait(lambda: r.state()['health'] == 'ok', 8), r.state())
+		self.assertNotIn('APP SLOW', r.log())
 
 	def test_a_dropped_event_channel_is_reopened_before_any_polling(self):
 		r = self.rig()
