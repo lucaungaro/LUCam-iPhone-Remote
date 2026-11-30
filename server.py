@@ -19,6 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(ROOT, 'python'))
 
+import lucam  # noqa: E402
 from lucam import CameraManager  # noqa: E402
 
 
@@ -34,6 +35,7 @@ class Server(ThreadingHTTPServer):
 
 def main():
 	ap = argparse.ArgumentParser()
+	ap.add_argument('--version', action='version', version='LUCam iPhone Remote ' + lucam.__version__)
 	ap.add_argument('--port', type=int, default=9980)
 	ap.add_argument('--config', default=os.path.join(ROOT, 'cameras.json'),
 					help='camera list file (default: cameras.json next to this script)')
@@ -84,7 +86,7 @@ def main():
 
 	server = Server(('0.0.0.0', args.port), Handler)
 	url = 'http://localhost:{}/'.format(args.port)
-	print('LUCam iPhone Remote on {}  (Ctrl-C to quit)'.format(url), flush=True)
+	print('LUCam iPhone Remote {} on {}  (Ctrl-C to quit)'.format(lucam.__version__, url), flush=True)
 	if manager.files and manager.files.path:
 		print('Log: {}'.format(manager.files.path), flush=True)
 		manager._log('started on {}'.format(url))

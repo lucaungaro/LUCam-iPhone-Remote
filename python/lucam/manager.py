@@ -20,7 +20,7 @@ import time
 import urllib.parse
 import uuid
 
-from . import api, discovery, events, filelog, livestream, stressrun
+from . import __version__, api, discovery, events, filelog, livestream, stressrun
 
 PARAMS = ('lens', 'iso', 'fps', 'shutter', 'wb', 'tint', 'letter', 'reel', 'codec', 'resolution', 'colorspace',
 		  'focus', 'autofocus', 'focusonce', 'focuslock', 'displaylut', 'cleanfeed', 'iris')
@@ -2138,6 +2138,7 @@ class CameraManager:
 			'discovery': disc,
 			'log': log,
 			'anyRecording': any(c['recording'] for c in cams),
+			'version': __version__,
 			'stress': self.stress.snapshot(),
 			'time': time.time(),
 		}
