@@ -20,7 +20,7 @@ import time
 import urllib.parse
 import uuid
 
-from . import api, discovery, events, filelog, livestream
+from . import api, discovery, events, filelog, livestream, stressrun
 
 PARAMS = ('lens', 'iso', 'fps', 'shutter', 'wb', 'tint', 'letter', 'reel', 'codec', 'resolution', 'colorspace',
 		  'focus', 'autofocus', 'focusonce', 'focuslock', 'displaylut', 'cleanfeed', 'iris')
@@ -1796,6 +1796,7 @@ class CameraManager:
 		self._save_timer = None
 		self.live = livestream.LiveServer()
 		self.notify = True                      # system notification on alarms (macOS), silent
+		self.stress = stressrun.StressRun(self)   # temporary: stress test button
 		self.settings = {'interface': 'auto'}   # network interface for discovery / live view
 		self.http_port = None                   # set by server.py, for the panel address
 		self._load()
@@ -2137,6 +2138,7 @@ class CameraManager:
 			'discovery': disc,
 			'log': log,
 			'anyRecording': any(c['recording'] for c in cams),
+			'stress': self.stress.snapshot(),
 			'time': time.time(),
 		}
 
@@ -2264,6 +2266,12 @@ class CameraManager:
 			return None
 		if parts == ['global', 'stream']:
 			self.stream(self.active_ids(), p['enabled'])
+			return None
+		if parts == ['global', 'stresstest']:   # temporary: {"start": true} or {"start": false}
+			if p.get('start', True):
+				self.stress.start()
+			else:
+				self.stress.cancel()
 			return None
 		if parts == ['global', 'stoplive']:
 			return {'stopped': self.stop_all_live()}

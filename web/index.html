@@ -133,6 +133,13 @@ main { padding: 12px 16px 40px; }
 .chev.open { transform: rotate(90deg); color: var(--accent); }
 .expand { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 10px 18px; margin: 4px -10px -8px; padding: 10px 14px 10px 52px; border-top: 1px solid var(--line); background: var(--panel-2); border-radius: 0 0 var(--radius) var(--radius); }
 .expand[hidden] { display: none; }
+/* temporary: stress test status */
+.stressbar { border: 1px solid var(--warn); border-radius: var(--radius); background: color-mix(in srgb, var(--warn) 8%, var(--panel)); padding: 8px 12px; margin-bottom: 10px; font-size: 12px; }
+.stressbar[hidden] { display: none; }
+.stressbar .phase { font-weight: 600; }
+.stressbar .cam { font-family: ui-monospace, "SF Mono", Menlo, monospace; color: var(--muted); margin-top: 3px; }
+.stressbar .x { float: right; cursor: pointer; color: var(--muted); }
+#stressBtn.on { border-color: var(--warn); color: var(--warn); }
 .expand .grp { display: flex; align-items: center; gap: 8px; }
 .expand .lbl { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .08em; }
 .expand input[type=range] { width: 320px; accent-color: var(--accent); }
@@ -181,6 +188,7 @@ main { padding: 12px 16px 40px; }
 	<span class="sub" id="summary">–</span>
 	<span class="conn"><span class="dot" id="connDot"></span><span id="connText">connecting…</span></span>
 	<span class="spacer"></span>
+	<button class="btn" id="stressBtn" title="Temporary: REC on armed cameras, wait 15 s, stress test them, wait 15 s, STOP">⚡ Stress test</button>
 	<button class="btn" id="stopLive" title="Cut every live feed and restore each camera's real recording format (ProRes, 4K…)" disabled>■ Stop all lives</button>
 	<a class="btn" href="/live" target="lucam-multiview">Multiview</a>
 	<button class="btn rec big" id="recAll"><span class="led"></span>REC ALL</button>
@@ -188,6 +196,7 @@ main { padding: 12px 16px 40px; }
 </header>
 
 <main>
+<div id="stressBar" class="stressbar" hidden></div>
 	<div class="scroll">
 		<div class="table">
 			<div class="row head">
@@ -1098,6 +1107,7 @@ async function poll() {
 		renderGlobal();
 		renderCams();
 		renderDiscovery();
+		renderStress();
 	} catch (e) {
 		if (++failures > 2) renderHeader(false);
 	}
@@ -1105,6 +1115,46 @@ async function poll() {
 }
 
 document.getElementById('stopLive').addEventListener('click', () => act('/global/stoplive'));
+
+// ---------------------------------------------------------------- stress test (temporary)
+let stressHidden = null;   // the finished run the user closed
+document.getElementById('stressBtn').addEventListener('click', () => {
+	const st = state.stress || {};
+	if (st.running) { act('/global/stresstest', { start: false }); return; }
+	const armed = state.cameras.filter(c => c.active && c.online);
+	if (!armed.length) { toast('No armed camera is online'); return; }
+	if (!confirm('Stress test ' + armed.map(c => c.name || c.address).join(', ') + '?\n\n'
+		+ 'Starts recording, waits 15 s, floods each phone with requests (up to 1600/s, stopping when it degrades), '
+		+ 'waits 15 s, then stops recording. It can take a few minutes.')) return;
+	stressHidden = null;
+	act('/global/stresstest', { start: true });
+});
+function renderStress() {
+	const st = state.stress || {};
+	const btn = document.getElementById('stressBtn'), bar = document.getElementById('stressBar');
+	btn.classList.toggle('on', !!st.running);
+	btn.textContent = st.running ? '■ Stop stress test' : '⚡ Stress test';
+	if (!st.phase || (!st.running && stressHidden === st.message)) { bar.hidden = true; return; }
+	bar.hidden = false;
+	const left = st.until ? ' · ' + Math.max(0, Math.ceil(st.until - state.time)) + ' s' : '';
+	const lines = [el('div', 'phase', (st.running ? 'Stress test: ' + st.phase + left : 'Stress test ' + (st.message || 'done')))];
+	if (!st.running) {
+		const x = el('span', 'x', '✕');
+		x.title = 'Close';
+		x.addEventListener('click', () => { stressHidden = st.message; renderStress(); });
+		lines[0].prepend(x);
+	}
+	for (const c of Object.values(st.cameras || {})) {
+		const r = (c.rows || [])[(c.rows || []).length - 1];
+		const stage = r ? r.target_rps + '/s → ' + r.achieved_rps + ' answered/s, ' + r.error_pct + '% errors, p95 '
+			+ (r.p95_ms == null ? '–' : r.p95_ms + ' ms') : 'no stage yet';
+		const extra = c.error ? ' · ' + c.error : c.brokeAt != null ? ' · degraded at ' + c.brokeAt + '/s' : '';
+		const rec = c.recovery != null ? ' · answered again after ' + c.recovery + ' s' : '';
+		lines.push(el('div', 'cam', (c.name || '') + ': ' + (c.state || 'waiting') + ' · ' + stage + extra + rec));
+	}
+	if (!st.running && st.csv) lines.push(el('div', 'cam', 'Results: ' + st.csv));
+	bar.replaceChildren(...lines);
+}
 document.getElementById('recAll').addEventListener('click', () => act('/global/record', { recording: true }));
 document.getElementById('stopAll').addEventListener('click', () => act('/global/record', { recording: false }));
 document.getElementById('addBtn').addEventListener('click', addCam);

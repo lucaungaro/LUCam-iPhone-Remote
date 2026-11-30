@@ -372,6 +372,29 @@ REST document. An iPhone 15 Pro offers Video, Extended Video, Film and HLG.
 All four stream fine with H.264, so live mode leaves colour space alone. It
 still saves and restores it with the rest of the format.
 
+## Stress test (temporary)
+
+To see how much a phone takes before it degrades. Read-only: it sends the same
+GET requests the controller can send, so no setting changes.
+
+- **⚡ Stress test** in the top bar: starts recording on the armed cameras that
+  are online, waits 15 s, then floods every one of them at once with requests,
+  in stages from 11 to 1600 a second (15 s each), stopping a camera's ramp at the
+  first stage where it degrades (over 20 % errors, or 95 % of answers slower than
+  2 s) and timing how long it then takes to answer normally. It waits 15 s more and
+  stops recording. A bar above the cameras follows it; **■ Stop stress test** ends
+  it early (recording is still stopped). Each stage's numbers go to
+  `stress-results/stress-<date>.csv` (not in git).
+- From a terminal, against one camera, without recording:
+
+  ```bash
+  python3 tools/stress_test.py 192.168.1.37
+  ```
+
+  `--rates 11,50,200` sets the stages, `--keepalive` reuses connections (higher
+  rates, less like the controller), `--no-stop` runs every stage. Close the
+  controller first, or its own requests add to the test's.
+
 ## Testing without iPhones
 
 ```bash
