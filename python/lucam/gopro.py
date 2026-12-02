@@ -1030,13 +1030,25 @@ class GoProWorker(threading.Thread):
 		except (api.ApiError, ValueError) as e:
 			self._error('shutter back to Auto after the change: could not set {} again ({})'.format(SHUTTERS[option], e))
 			return
+		if (self.state.get('error') or '').startswith('shutter back to Auto'):
+			self._update(error=None)   # from an earlier change: set again now
 		if SHUTTERS[option] != shutter:
 			self.manager._log('{}: shutter {} at {} fps ({:g}°)'.format(self._label(), SHUTTERS[option], fps_after, angle))
 
+	SETTING_BUSY_WAIT = 4.0   # s: just after a change a HERO13 can answer 500 or 503 for a moment
+
 	def _send_setting(self, setting, option, table, retry=None):
 		"""retry(offered labels) -> another option, when the camera refuses this one."""
+		until = time.monotonic() + self.SETTING_BUSY_WAIT
 		try:
-			self.client.get('/gopro/camera/setting', setting=setting, option=option)
+			while True:
+				try:
+					self.client.get('/gopro/camera/setting', setting=setting, option=option)
+					break
+				except api.ApiError as e:
+					if e.status not in (500, 503) or time.monotonic() > until:
+						raise
+				time.sleep(0.5)
 		except api.ApiError as e:
 			if e.status == 403:
 				offered = [a for a in _allowed(e) if a in table.values()]

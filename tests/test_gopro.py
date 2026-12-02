@@ -251,6 +251,14 @@ class GoProTest(unittest.TestCase):
 						retry=lambda offered: gopro._nearest(gopro.SHUTTERS, '1/24', 25, offered))
 		self.assertEqual(gopro.SHUTTERS[r.mock('stats')['settings']['145']], '1/25')
 
+	def test_a_setting_waits_while_the_camera_is_busy(self):
+		r = self.rig()
+		self.online(r)
+		r.mock('set', {'busy': 4})   # as just after an anti-flicker change
+		self.assertEqual(r.manager.set_param(r.id, 'shutter', '1/100'), '1/100')
+		self.assertTrue(wait(lambda: r.state()['shutter'] == '1/100'), r.log())
+		self.assertIsNone(r.state()['error'])
+
 	def test_the_shutter_menu_lists_what_the_camera_offers(self):
 		r = self.rig()
 		self.online(r)
