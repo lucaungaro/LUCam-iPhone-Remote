@@ -11,7 +11,8 @@ Add it to a running controller:
          -d '{"address": "http://127.0.0.1:8181", "password": "secret"}'
 
 For tests it can be made to misbehave: POST /mock/stop (stops recording by
-itself), /mock/start (REC on the camera), /mock/set {"battery": 5, "overheating": 1, "deaf": true}.
+itself), /mock/start (REC on the camera), /mock/set {"battery": 5, "overheating": 1, "deaf": true,
+"shutters": ["1/50", "1/100"]}.
 /mock/livestream does what a livestream setup over Bluetooth does: livestream mode,
 ready; a REC then streams instead of recording, and a STOP goes back to video.
 """
@@ -23,6 +24,22 @@ import threading
 import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'python'))
+from lucam.gopro import FPS, SHUTTERS, shutters_for  # noqa: E402  (the HERO13's tables)
+
+# The resolutions a HERO13 Black supports, as it lists them for an option it doesn't have.
+RESOLUTIONS = [(35, '5.3K'), (100, '5.3K'), (113, '5.3K'), (107, '5.3K'), (1, '4K'), (112, '4K'), (108, '4K'),
+			   (36, '4K'), (37, '4K 1:1'), (4, '2.7K'), (111, '2.7K'), (9, '1080'), (109, '4K'), (110, '1080'),
+			   (38, '900'), (12, '720')]
+
+# Aspect ratio (setting 108) of each resolution, and what a ratio change makes the
+# camera pick by itself (resolution, frame rate), as a HERO13 did from 4K 30 fps.
+RATIOS = {35: 5, 100: 1, 113: 0, 107: 3, 1: 1, 112: 0, 108: 3, 36: 5, 37: 6, 4: 1, 111: 0, 9: 1, 109: 4, 110: 4,
+		  38: None, 12: 1}
+RATIO_PICKS = {0: (111, 1), 1: (1, 5), 3: (108, 5), 4: (109, 8), 6: (37, 8)}
 
 PRESETS = [
 	{'id': 0, 'titleId': 1, 'isVisible': True},                                   # Standard
@@ -36,7 +53,7 @@ class GoPro:
 	def __init__(self, name, password):
 		self.name, self.password = name, password
 		self.lock = threading.Lock()
-		self.settings = {2: 1, 3: 9, 59: 4, 121: 4, 182: 1, 184: 0, 175: 1, 134: 1,
+		self.settings = {2: 1, 3: 9, 59: 4, 121: 4, 182: 1, 184: 0, 175: 1, 134: 1, 108: 1,
 						 102: 9, 13: 9, 145: 0, 115: 0}   # ISO min/max Auto, shutter Auto, WB Auto   # 4K, 25, auto-off 5 min, Linear, High, Standard, Pro controls
 		self.status = {6: 0, 8: 0, 10: 0, 13: 0, 35: 7200, 60: 1000, 70: 85, 82: 1, 85: 0, 96: 1000, 97: 0}
 		self.takes = self.streams = 0
@@ -45,6 +62,7 @@ class GoPro:
 		self.deaf = False
 		self.clock = None
 		self.requests = 0
+		self.shutters = None   # names of the shutter speeds offered, instead of a HERO13's
 
 	def state(self):
 		with self.lock:
@@ -95,6 +113,8 @@ def make_handler(cam, verbose):
 							cam.busy = int(v)
 						elif k == 'overheating':
 							cam.status[6] = int(v)
+						elif k == 'shutters':
+							cam.shutters = v
 				elif what == 'stats':
 					return self._send(200, {'requests': cam.requests, 'clock': cam.clock, 'takes': cam.takes,
 											'streams': cam.streams,
@@ -155,19 +175,44 @@ def make_handler(cam, verbose):
 					# as a HERO13: ISO min never above ISO max (9 = Auto)
 					iso = {8: 100, 7: 200, 2: 400, 4: 800, 1: 1600, 3: 3200, 0: 6400}
 					sid, opt = int(q['setting']), int(q['option'])
+					if sid == 2 and opt not in dict(RESOLUTIONS):   # as a HERO13: what it supports
+						return self._send(403, {'error': 4, 'option_id': opt, 'setting_id': 2, 'supported_options': [
+							{'display_name': n, 'id': i} for i, n in RESOLUTIONS]})
 					lo, hi = (opt, cam.settings[13]) if sid == 102 else (cam.settings[102], opt) if sid == 13 else (None, None)
 					if lo in iso and hi in iso and iso[lo] > iso[hi]:
 						return self._send(403, {'error': 3, 'option_id': opt, 'setting_id': sid, 'available_options': []})
-					# as a HERO13: no shutter slower than a frame (1/24 at 25 fps)
-					if sid == 145 and opt == 3 and cam.settings[3] != 10:
-						return self._send(403, {'error': 3, 'option_id': 3, 'setting_id': 145, 'available_options': [
-							{'display_name': 'Auto', 'id': 0}, {'display_name': '1/50', 'id': 7}]})
+					# as a HERO13: the speeds offered depend on the frame rate and anti-flicker
+					# (1/24, 1/48... at 24 fps; 1/25, 1/50... at 24 fps on 50 Hz), never slower than a frame
+					if sid == 145 and opt not in (0, 57):
+						offered = cam.shutters or shutters_for(float(FPS[cam.settings[3]]), cam.settings[134] == 1)
+						if SHUTTERS.get(opt) not in offered:
+							ids = {n: i for i, n in SHUTTERS.items()}
+							return self._send(403, {'error': 3, 'option_id': opt, 'setting_id': 145, 'available_options': [
+								{'display_name': n, 'id': ids[n]} for n in ['Auto'] + list(offered) if n in ids]})
 					# as a HERO13: 25/50 fps need anti-flicker PAL (1), 30/60 NTSC (0)
 					pal, ntsc = {9: '25', 6: '50', 2: '100'}, {8: '30', 5: '60', 1: '120'}
 					if int(q['setting']) == 3 and int(q['option']) in (ntsc if cam.settings[134] else pal):
 						offer = dict(pal if cam.settings[134] else ntsc, **{10: '24'})
 						return self._send(403, {'error': 3, 'option_id': int(q['option']), 'setting_id': 3,
 												'available_options': [{'display_name': v, 'id': k} for k, v in offer.items()]})
+					if sid == 2 and opt == 112 and cam.settings[3] == 1:   # as a HERO13: no 4K 4:3 at 120 fps
+						return self._send(403, {'error': 3, 'option_id': opt, 'setting_id': 2, 'available_options': [
+							{'display_name': '2.7K', 'id': 111}]})
+					if sid == 2 and RATIOS.get(opt) not in (None, cam.settings[108]):   # as a HERO13: ratio first
+						return self._send(403, {'error': 3, 'option_id': opt, 'setting_id': 2, 'available_options': [
+							{'display_name': n, 'id': i} for i, n in RESOLUTIONS if RATIOS.get(i) == cam.settings[108]]})
+					if sid == 108:
+						if opt not in RATIO_PICKS:   # 21:9 is not offered at this frame rate
+							return self._send(403, {'error': 3, 'option_id': opt, 'setting_id': 108, 'available_options': [
+								{'display_name': str(k), 'id': k} for k in RATIO_PICKS]})
+						if opt != cam.settings[108]:
+							cam.settings[2], cam.settings[3] = RATIO_PICKS[opt]
+							cam.settings[145] = 0
+					if sid == 134 and opt != cam.settings[134]:   # the frame rate moves to the other system's
+						swap = {8: 9, 5: 6, 1: 2} if opt == 1 else {9: 8, 6: 5, 2: 1}
+						if cam.settings[3] in swap:
+							cam.settings[3] = swap[cam.settings[3]]
+						cam.settings[145] = 0   # the speeds offered change too (even at 24 fps)
 					cam.settings[int(q['setting'])] = int(q['option'])
 					if int(q['setting']) in (2, 3):   # as a HERO13: frame rate or resolution -> shutter Auto
 						cam.settings[145] = 0
@@ -177,7 +222,11 @@ def make_handler(cam, verbose):
 				return self._send(200, {'presetGroupArray': [
 					{'id': 1000, 'presetArray': PRESETS},
 					{'id': 'PRESET_GROUP_ID_TIMELAPSE', 'presetArray': [
-						{'id': 851968, 'titleId': 'PRESET_TITLE_SIMPLE_TIME_WARP', 'userDefined': False}]}]})
+						{'id': 851968, 'titleId': 'PRESET_TITLE_SIMPLE_TIME_WARP', 'userDefined': False},
+						{'id': 131073, 'titleId': 'PRESET_TITLE_TIME_LAPSE', 'userDefined': False}]},
+					{'id': 'PRESET_GROUP_ID_PHOTO', 'presetArray': [
+						{'id': 65536, 'titleId': 'PRESET_TITLE_PHOTO', 'userDefined': False},
+						{'id': 65539, 'titleId': 'PRESET_TITLE_NIGHT', 'userDefined': False}]}]})
 			if p == '/gopro/camera/presets/load':
 				with cam.lock:
 					cam.status[97] = int(q['id'])

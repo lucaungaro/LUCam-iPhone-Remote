@@ -2339,6 +2339,11 @@ class CameraManager:
 				self.record([cam_id], bool(p['recording']))
 			elif action == 'autowb':
 				self.auto_wb([cam_id])
+			elif action == 'antiflicker':   # a GoPro's: {"hz": 50 | 60}
+				w = self._worker(cam_id)
+				if getattr(w, 'kind', '') != 'gopro':
+					raise ValueError('anti-flicker is a GoPro setting')
+				w.queue('antiflicker', int(p['hz']))
 			elif action == 'stream':
 				self.stream([cam_id], p['enabled'])
 			elif action == 'refresh':

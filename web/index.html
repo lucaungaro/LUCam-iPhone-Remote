@@ -744,6 +744,14 @@ function buildPresets(r, cam) {
 	r.presetFileButtons = [download, del, save, upload];   // not on a GoPro: its presets can only be switched
 	r.presetAll = [r.presetSel, download, apply, del, save, upload];
 	g.append(el('span', 'lbl', 'Presets'), r.presetSel, download, apply, del, save, upload, file);
+	if (cam.kind === 'gopro') {
+		// anti-flicker: 50 Hz (PAL: 25, 50, 100 fps) or 60 Hz (NTSC: 30, 60, 120 fps)
+		r.antiFlicker = el('button', 'switch', 'Anti-flicker 50 Hz');
+		r.antiFlicker.addEventListener('click', () => {
+			act('/cameras/' + cam.id + '/antiflicker', { hz: r.cam.goproAntiFlicker === 50 ? 60 : 50 });
+		});
+		g.append(el('span', 'sep'), r.antiFlicker);
+	}
 	return g;
 }
 
@@ -870,6 +878,16 @@ function renderExpand(r, cam) {
 	r.chev.title = 'More controls (focus' + (locked ? ', locked' : afOn ? ', AF on' : '') + ', presets, LUT, clean feed)';
 	renderMonitorSwitches(r, cam);
 	for (const b of r.presetAll) b.disabled = !cam.online || (r.presetButtons.includes(b) && !r.presetCount);
+	if (r.antiFlicker) {
+		const on = cam.goproAntiFlicker === 50;
+		r.antiFlicker.classList.toggle('on', on);
+		r.antiFlicker.textContent = 'Anti-flicker 50 Hz';
+		r.antiFlicker.disabled = !cam.online || cam.goproAntiFlicker == null || cam.recording || !!cam.liveOurs || !!cam.goproEasy;
+		r.antiFlicker.title = (on ? 'On: 50 Hz lights (Europe...), frame rates 25, 50, 100 fps. Click for 60 Hz.'
+			: 'Off: 60 Hz (America...), frame rates 30, 60, 120 fps. Click for 50 Hz.')
+			+ (cam.recording ? '\nNot while it records.' : cam.liveOurs ? '\nNot during the live view.' : '')
+			+ '\nThe frame rate moves with it (30 to 25 fps...), the shutter angle is kept.';
+	}
 	if (cam.online && r.presetCount === undefined && !r.expand.hidden && !r.presetLoading) {
 		r.presetLoading = true;
 		loadPresets(r).finally(() => { r.presetLoading = false; });
@@ -884,13 +902,24 @@ function resolutionName(cam, value) {
 	const o = (cam.resolutionOptions || []).find(o => o.value === value);
 	return o ? o.label.split(' · ')[0] || value : value;
 }
+// A GoPro's capture mode (preset): {value, label, group} or undefined.
+function goproMode(cam) {
+	return (cam.goproModes || []).find(m => m.value === cam.goproMode);
+}
 function formatLabel(cam) {
-	if (cam.kind === 'gopro' && cam.goproNotVideo)   // a REC there takes no video
+	const mode = cam.kind === 'gopro' ? goproMode(cam) : null;
+	if (mode && mode.group === 'Photo')   // a REC there takes no video
+		return '⚠ ' + mode.label + ' mode: photos, no video';
+	if (cam.kind === 'gopro' && cam.goproNotVideo && !mode)
 		return '⚠ ' + cam.goproNotVideo + ' mode, not video';
 	if (cam.kind === 'gopro' && cam.goproEasy)   // its settings can't be changed
 		return '⚠ Easy controls: settings locked';
-	if (cam.kind === 'gopro')   // resolution · profile · bit rate
-		return [resolutionName(cam, cam.resolution), cam.colorspace, codecName(cam, cam.codec).replace(' bit rate', '')].filter(Boolean).join(' · ');
+	if (cam.kind === 'gopro') {   // [mode ·] resolution · profile · bit rate
+		const fmt = [resolutionName(cam, cam.resolution), cam.colorspace, codecName(cam, cam.codec).replace(' bit rate', '')];
+		// plain video needs no name; anything else (Burst Slo-Mo, TimeWarp...) is said, time lapses with a warning
+		const name = mode && mode.label !== 'Video' ? (mode.group === 'Time lapse' ? '⚠ ' : '') + mode.label : '';
+		return [name, ...fmt].filter(Boolean).join(' · ');
+	}
 	if (!cam.codec) return '';
 	return [codecName(cam, cam.codec), resolutionName(cam, cam.resolution), cam.colorspace].filter(Boolean).join(' · ');
 }
@@ -912,8 +941,54 @@ function showFormatPanel(anchor, cam) {
 		p.append(l);
 		return sel;
 	};
-	const resSel = mkSelect('Resolution', cam.resolutionOptions || [], cam.resolution);
 	const gp = cam.kind === 'gopro';
+	let modeSel = null;
+	if (gp && (cam.goproModes || []).length) {
+		// Capture mode: the camera's presets, grouped as in its menus
+		const l = el('label', '', 'Mode');
+		modeSel = el('select');
+		const groups = {};
+		for (const m of cam.goproModes) {
+			if (!groups[m.group]) { groups[m.group] = el('optgroup'); groups[m.group].label = m.group; modeSel.append(groups[m.group]); }
+			const opt = el('option', '', m.label);
+			opt.value = m.value;
+			groups[m.group].append(opt);
+		}
+		if (goproMode(cam)) modeSel.value = cam.goproMode;
+		else { const o = el('option', '', '–'); o.value = ''; modeSel.prepend(o); modeSel.value = ''; }
+		modeSel.disabled = !cam.online || cam.recording || !!cam.liveOurs;
+		modeSel.title = cam.recording ? 'Not while it records' : cam.liveOurs ? 'Not during the live view' : 'The camera\'s capture mode';
+		l.append(modeSel);
+		p.append(l);
+	}
+	const ro = cam.resolutionOptions || [];
+	let resSel;
+	if (gp && ro.length && ro[0].size) {
+		// a GoPro's resolution ids are an aspect ratio and a size: two menus, one id.
+		// The ratio first: the sizes listed are those that exist in it.
+		const cur = ro.find(o => o.value === cam.resolution) || {};
+		const order = ['16:9', '4:3', '8:7', '21:9', '9:16', '1:1'];
+		const rank = r => (order.indexOf(r) + 1) || order.length + 1;
+		const ratios = [...new Set(ro.map(o => o.ratio))].sort((a, b) => rank(a) - rank(b))
+			.map(v => ({ value: v, label: v || 'other' }));
+		const ratioSel = mkSelect('Aspect ratio', ratios, cur.ratio);
+		const sizeSel = mkSelect('Resolution', [], null);
+		let size = cur.size;   // kept across ratios when the new ratio has it
+		const fillSizes = () => {
+			const ss = ro.filter(o => o.ratio === ratioSel.value);
+			sizeSel.replaceChildren(...ss.map(o => { const e = el('option', '', o.size); e.value = o.value; return e; }));
+			sizeSel.value = (ss.find(o => o.size === size) || ss[0] || {}).value;
+		};
+		ratioSel.addEventListener('change', fillSizes);
+		sizeSel.addEventListener('change', () => { size = (ro.find(o => o.value === sizeSel.value) || {}).size; });
+		fillSizes();
+		resSel = {   // what the rest of the panel needs of a resolution menu
+			get value() { return sizeSel.value; },
+			get disabled() { return sizeSel.disabled; },
+			set disabled(d) { sizeSel.disabled = ratioSel.disabled = d; },
+			addEventListener(type, fn) { ratioSel.addEventListener(type, fn); sizeSel.addEventListener(type, fn); },
+		};
+	} else resSel = mkSelect('Resolution', ro, cam.resolution);
 	const codecSel = mkSelect(gp ? 'Bit rate' : 'Codec', cam.codecOptions || [], cam.codec);
 	resSel.addEventListener('change', () => {
 		// the camera's codec list depends on resolution; it is refreshed after applying
@@ -923,6 +998,18 @@ function showFormatPanel(anchor, cam) {
 	const csSel = csOptions.length ? mkSelect(gp ? 'Profile' : 'Colour space', csOptions, cam.colorspace) : null;
 	if (!csSel) p.append(el('div', 'hint', 'Colour space: not reported by this camera.'));
 	if (cam.liveMode) p.append(el('div', 'hint live', 'In live view: changes are saved and applied when the live view stops or REC starts.'));
+	let modeHint = null;
+	if (modeSel) {
+		// the other settings belong to the current mode: a new mode first, then its format
+		modeHint = el('div', 'hint', 'Resolution, bit rate and profile are those of the new mode: set them after switching.');
+		modeHint.hidden = true;
+		p.append(modeHint);
+		modeSel.addEventListener('change', () => {
+			const switching = modeSel.value !== (cam.goproMode || '') && modeSel.value !== '';
+			for (const s of [resSel, codecSel, csSel]) if (s) s.disabled = switching;
+			modeHint.hidden = !switching;
+		});
+	}
 	const buttons = el('div', 'buttons');
 	const cancel = el('button', 'btn', 'Cancel');
 	const apply = el('button', 'btn primary', 'Apply');
@@ -930,10 +1017,15 @@ function showFormatPanel(anchor, cam) {
 	apply.addEventListener('click', async () => {
 		// one request at a time so the camera worker queues them in this order
 		const base = '/cameras/' + cam.id + '/set';
+		if (modeSel && modeSel.value && modeSel.value !== cam.goproMode) {
+			closeMenu();
+			await act('/cameras/' + cam.id + '/presets/apply', { name: modeSel.value });
+			return;
+		}
 		const changes = [];
-		if (resSel.value !== cam.resolution) changes.push({ param: 'resolution', value: resSel.value });
+		if (!resSel.disabled && resSel.value !== cam.resolution) changes.push({ param: 'resolution', value: resSel.value });
 		if (!codecSel.disabled && codecSel.value !== cam.codec) changes.push({ param: 'codec', value: codecSel.value });
-		if (csSel && csSel.value !== cam.colorspace) changes.push({ param: 'colorspace', value: csSel.value });
+		if (csSel && !csSel.disabled && csSel.value !== cam.colorspace) changes.push({ param: 'colorspace', value: csSel.value });
 		closeMenu();
 		for (const c of changes) await act(base, c);
 	});

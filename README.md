@@ -331,8 +331,12 @@ and why (wrong password, network not seen, unsupported network type...);
     sets both ends to the value, which fixes it; a range set on the camera
     shows as "100-1600".
   - Shutter: only fractions of a frame at the current frame rate (at 25 fps
-    1/25, 1/50, 1/75, 1/100...; at 30 fps 1/30, 1/45, 1/60...), or Auto. A
-    shutter angle from the global row becomes the matching speed.
+    1/25, 1/50, 1/75, 1/100...; at 30 fps 1/30, 1/45, 1/60...), or Auto. At 24
+    fps with the anti-flicker on 50 Hz a HERO13 offers the 25 fps speeds (1/25,
+    1/50...), on 60 Hz 1/24, 1/48... LUCam reads the list from the camera
+    whenever the frame rate, anti-flicker, resolution or mode changes, so the
+    menu shows what the camera takes. A shutter angle from the global row
+    becomes the nearest speed in it.
   - White balance: Auto, Native, or 2300, 2800, 3200, 4000, 4500, 5000, 5500,
     6000, 6500 K (5600 K gives 5500 K). AWB sets it to Auto.
 
@@ -340,6 +344,20 @@ and why (wrong password, network not seen, unsupported network type...);
   Tint and iris don't exist on a GoPro (fixed aperture), nor does focus: those
   fields are greyed out, and the global row leaves GoPros out of them (and out of
   the lens, given in mm there).
+- **Aspect ratio and resolution**: two menus in the format drop-down, the ratio
+  first (16:9, 4:3, 8:7, 21:9, 9:16, 1:1), then the sizes the camera supports in
+  it (5.3K, 4K, 2.7K, 1080...); the row shows both (4K 16:9).
+- **Anti-flicker 50 Hz**: a switch in the expanded row, next to the presets. On
+  (50 Hz, Europe...) the frame rates are 25, 50, 100 fps; off (60 Hz) 30, 60,
+  120. The camera moves the frame rate with it, and LUCam keeps the shutter angle.
+- **Capture mode**: **Mode** at the top of the format drop-down, grouped as on
+  the camera: Video (Video, Burst Slo-Mo...), Time lapse (TimeWarp, Time Lapse,
+  Night Lapse, Star Trails...) and Photo. The row shows any mode other than plain
+  video in front of the format, with ⚠ for a time lapse or photo mode. Each mode
+  keeps its own settings, and on a HERO13 changes made from here are not saved
+  into the mode: after a round trip through another mode, Video comes back with
+  the settings stored in it (frame rate, ISO, shutter...), so set them again.
+  Not while it records or during its live view.
 - **Presets**: listed and switched from the expanded row, for the rest of
   Protune (colour, sharpness, exposure compensation...).
 - The **camera letter** is kept by the controller (a GoPro has no slate).

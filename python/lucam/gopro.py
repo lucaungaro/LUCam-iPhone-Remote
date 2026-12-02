@@ -61,17 +61,26 @@ SHUTTERS = {0: 'Auto', 57: 'Auto Cinematic', 67: '1/8640', 56: '1/7680', 66: '1/
 SHUTTER_FACTORS = (1, 1.5, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256)
 
 
-def shutters_for(fps):
-	"""The shutter speeds the camera offers at fps, fastest last (all of them if fps is unknown)."""
+def shutters_for(fps, pal=False):
+	"""The shutter speeds a HERO13 offers at fps, fastest first (all of them if fps
+	is unknown). At 24 fps with the anti-flicker on 50 Hz it offers the 25 fps
+	ones (1/25, 1/50...). What the camera itself lists is read when it can be."""
 	speeds = [v for v in SHUTTERS.values() if v.startswith('1/')]
 	if not fps:
 		return speeds
+	if pal and abs(fps - 24) < 0.01:
+		fps = 25
 	wanted = [fps * f for f in SHUTTER_FACTORS]
 	return [v for v in speeds if any(abs(float(v[2:]) - w) < 0.01 for w in wanted)] or speeds
 
 
 WBS = {0: 'Auto', 4: 'Native', 8: '2300', 9: '2800', 10: '3200', 5: '4000', 11: '4500', 12: '5000', 2: '5500',
 	   7: '6000', 3: '6500'}
+# A HERO13 keeps the aspect ratio as a setting of its own: a resolution of another
+# ratio is refused until it changes, and changing it makes the camera pick a
+# resolution and frame rate of its own.
+S_RATIO = 108
+RATIO_IDS = {'4:3': 0, '16:9': 1, '8:7': 3, '9:16': 4, '21:9': 5, '1:1': 6}
 S_ANTI_FLICKER = 134   # 0 NTSC (60 Hz), 1 PAL (50 Hz): which frame rates exist
 PAL_FPS, NTSC_FPS = {'25', '50', '100', '200'}, {'30', '60', '120', '240'}   # 24 exists in both
 ST_OVERHEATING, ST_BUSY, ST_ENCODING, ST_DURATION = 6, 8, 10, 13
@@ -81,6 +90,16 @@ RESOLUTIONS = {1: '4K', 4: '2.7K', 6: '2.7K 4:3', 7: '1440', 9: '1080', 12: '720
 			   24: '5K', 25: '5K 4:3', 26: '5.3K 8:7', 27: '5.3K 4:3', 28: '4K 8:7', 31: '8K', 35: '5.3K 21:9',
 			   36: '4K 21:9', 37: '4K 1:1', 38: '900', 100: '5.3K', 107: '5.3K 8:7', 108: '4K 8:7', 109: '4K 9:16',
 			   110: '1080 9:16', 111: '2.7K 4:3', 112: '4K 4:3', 113: '5.3K 4:3'}
+
+
+def resolution_parts(label):
+	"""'4K 4:3' -> ('4K', '4:3'); a label without a ratio is 16:9 (900 and 1440 excepted)."""
+	size, _, ratio = label.partition(' ')
+	if not ratio:
+		ratio = {'900': '', '1440': '4:3'}.get(size, '16:9')
+	return size, ratio
+
+
 FPS = {0: '240', 1: '120', 2: '100', 3: '90', 5: '60', 6: '50', 8: '30', 9: '25', 10: '24', 13: '200', 15: '400',
 	   16: '360', 17: '300'}
 LENSES = {0: 'Wide', 2: 'Narrow', 3: 'SuperView', 4: 'Linear', 7: 'Max SuperView', 8: 'Linear + Horizon Leveling',
@@ -94,6 +113,12 @@ PRESET_TITLES = {0: 'Activity', 1: 'Standard', 2: 'Cinematic', 3: 'Photo', 4: 'L
 				 74: 'Extended Battery', 75: 'Longest Battery', 79: 'Full Frame', 82: 'Standard Quality',
 				 83: 'Basic Quality', 93: 'Highest Quality'}
 VIDEO_GROUP = 1000
+# Capture modes: the camera's presets, in its groups (numbers or, on a HERO13, enum names).
+MODE_GROUPS = ((1000, 'PRESET_GROUP_ID_VIDEO', 'Video'), (1002, 'PRESET_GROUP_ID_TIMELAPSE', 'Time lapse'),
+			   (1001, 'PRESET_GROUP_ID_PHOTO', 'Photo'))
+# As the camera's own menus name them (a HERO13 sends enum names).
+MODE_NAMES = {'BURST_SLOMO': 'Burst Slo-Mo', 'TIME_WARP': 'TimeWarp', 'STAR_TRAIL': 'Star Trails',
+			  'LIGHT_TRAIL': 'Vehicle Lights', 'NIGHT': 'Night Photo', 'SIMPLE_TIME_WARP': 'TimeWarp'}
 LIVE_GROUP = 1006         # its livestream mode (preset group)
 ST_PRESET_GROUP = 96
 LIVE_HELPER = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'tools', 'gopro_live.py')
@@ -196,7 +221,8 @@ def preset_name(p):
 		return p['customName']
 	title = p.get('titleId')
 	if isinstance(title, str):   # some firmware sends enum names
-		title = title.replace('PRESET_TITLE_', '').replace('_', ' ').title()
+		key = title.replace('PRESET_TITLE_', '')
+		title = MODE_NAMES.get(key) or key.replace('_', ' ').title()
 	else:
 		title = PRESET_TITLES.get(title, 'Preset {}'.format(p.get('id')))
 	n = p.get('titleNumber')
@@ -237,6 +263,12 @@ class GoProWorker(threading.Thread):
 		self.commands = queue.Queue()
 		self._halt = threading.Event()
 		self._presets = []        # [{'id': n, 'label': name}] of the video group
+		self._modes = []          # every capture mode: [{'value': id, 'label': name, 'group': 'Video'...}]
+		self._resolutions = None  # the resolution ids this camera supports (asked on connecting)
+		self._ratio = None        # its aspect ratio setting, on a camera that has one
+		self._shutters = None     # the shutter speeds the camera lists for its current format
+		self._shutter_key = None  # (resolution, fps, anti-flicker, mode) they were read for
+		self._shutter_recheck = 0.0
 		self._anti_flicker = None
 		self._other_presets = {}  # id -> name, photo and time lapse presets: a REC there is no video
 		self._rec_ours = False
@@ -265,7 +297,7 @@ class GoProWorker(threading.Thread):
 			'iso': None, 'isoOptions': [int(v) for v in _numbers(ISOS)], 'shutter': None, 'shutterOptions': _numbers(SHUTTERS),
 			'wb': None, 'wbOptions': [int(v) for v in _numbers(WBS)],
 			'battery': None, 'remaining': None, 'overheating': False, 'cold': False,
-			'goproPresets': [], 'goproPreset': None, 'goproNotVideo': None, 'goproEasy': False,
+			'goproPresets': [], 'goproPreset': None, 'goproModes': [], 'goproMode': None, 'goproAntiFlicker': None, 'goproNotVideo': None, 'goproEasy': False,
 			'displayLuts': {}, 'cleanFeeds': {}, 'focusControllable': False, 'irisControllable': False,
 			'streaming': None, 'streamBitrate': 0, 'liveOurs': False, 'livePath': None, 'liveWarning': None,
 			'unsupported': list(UNSUPPORTED), 'lastSeen': 0,
@@ -301,7 +333,8 @@ class GoProWorker(threading.Thread):
 		if table is not None:
 			try:
 				fps = float(self.state['fps']) if self.state.get('fps') else None
-				label = table[_nearest(table, value, fps)]
+				allowed = self._shutter_choices(fps) if table is SHUTTERS else None
+				label = table[_nearest(table, value, fps, allowed)]
 			except (TypeError, ValueError):
 				return value
 			return int(label) if param in ('iso', 'wb') and label.isdigit() else label
@@ -408,8 +441,82 @@ class GoProWorker(threading.Thread):
 					self._label(), e))
 		self._set_clock()
 		self._load_presets()
+		self._resolutions = self._supported(S_RESOLUTION) or self._resolutions
 		self.manager._log('{}: connected ({}{})'.format(self._label(), model,
 														 ', firmware ' + upd['software'] if upd['software'] else ''))
+
+	def _supported(self, setting):
+		"""The options a camera has for a setting: asked with one it can't have (a
+		HERO13 answers 403 with its "supported_options"). None if it doesn't say."""
+		try:
+			self.client.get('/gopro/camera/setting', setting=setting, option=250)
+		except api.ApiError as e:
+			if e.status == 0:
+				raise
+			try:
+				body = json.loads(getattr(e, 'body', '') or '{}')
+			except ValueError:
+				return None
+			ids = [o.get('id') for o in body.get('supported_options') or [] if isinstance(o, dict)]
+			return [i for i in ids if isinstance(i, int)] or None
+		return None
+
+	def _check_shutters(self, st):
+		"""Read the shutter speeds the camera offers whenever its format changes
+		(frame rate, anti-flicker, resolution, mode), and again a few seconds later:
+		just after a change a HERO13 can still list the old ones."""
+		settings, status = st.get('settings') or {}, st.get('status') or {}
+		key = tuple(settings.get(str(k)) for k in (S_RESOLUTION, S_FPS, S_ANTI_FLICKER)) + (status.get(str(ST_PRESET)),)
+		now = time.monotonic()
+		if key == self._shutter_key and not (self._shutter_recheck and now >= self._shutter_recheck):
+			return
+		first = key != self._shutter_key
+		self._shutter_key = key
+		self._shutter_recheck = now + 3.0 if first else 0.0
+		if self.state['recording'] or self.live_mode or self.state.get('goproNotVideo') \
+				or settings.get(str(S_SHUTTER)) is None or settings.get(str(S_FPS)) is None:
+			self._shutters = None
+			return
+		fps = float(_label(FPS, settings[str(S_FPS)]))
+		self._shutters = self._offered_shutters(fps, settings[str(S_SHUTTER)])
+		self._update(shutterOptions=sorted(self._shutter_choices(fps), key=lambda v: -float(v[2:])))
+
+	def _offered_shutters(self, fps, current):
+		"""Ask for a speed the camera can't have now (slower than a frame, or at
+		24 fps one far too fast): its refusal lists what it offers."""
+		probe = 67 if fps < 25 else 3   # 1/8640, or 1/24
+		try:
+			self.client.get('/gopro/camera/setting', setting=S_SHUTTER, option=probe)
+		except api.ApiError as e:
+			if e.status != 403:
+				return None
+			try:
+				body = json.loads(getattr(e, 'body', '') or '{}')
+			except ValueError:
+				return None
+			names = [o.get('display_name') for o in body.get('available_options') or [] if isinstance(o, dict)]
+			speeds = [n for n in names if isinstance(n, str) and n.startswith('1/') and n in SHUTTERS.values()]
+			return speeds or None
+		# taken after all: put the shutter back as it was
+		try:
+			self.client.get('/gopro/camera/setting', setting=S_SHUTTER, option=current)
+		except api.ApiError:
+			pass
+		return None
+
+	def _shutter_choices(self, fps):
+		"""The speeds the camera offers now: as it listed them, else as computed."""
+		if self._shutters:
+			return self._shutters
+		return shutters_for(fps, self._anti_flicker == 1)
+
+	def _resolution_options(self):
+		ids = [i for i in (self._resolutions or []) if i in RESOLUTIONS] or list(RESOLUTIONS)
+		opts = []
+		for i in ids:
+			size, ratio = resolution_parts(RESOLUTIONS[i])
+			opts.append({'value': str(i), 'label': '{} {}'.format(size, ratio).strip(), 'size': size, 'ratio': ratio})
+		return opts
 
 	def _set_clock(self):
 		"""The camera's clock to the Mac's: its clips' timecode comes from it."""
@@ -434,7 +541,7 @@ class GoProWorker(threading.Thread):
 			return
 		groups = data.get('presetGroupArray') or data.get('preset_group_array') or []
 		video = [g for g in groups if g.get('id') in (VIDEO_GROUP, 'PRESET_GROUP_ID_VIDEO')] or groups[:1]
-		presets = []
+		presets, modes = [], []
 		for g in video:
 			for p in g.get('presetArray') or g.get('preset_array') or []:
 				if p.get('isVisible', p.get('is_visible', True)) is False:
@@ -442,8 +549,14 @@ class GoProWorker(threading.Thread):
 				presets.append({'id': p.get('id'), 'label': preset_name(p)})
 		self._other_presets = {p.get('id'): preset_name(p) for g in groups if g not in video
 							   for p in g.get('presetArray') or g.get('preset_array') or []}
-		self._presets = presets
-		self._update(goproPresets=[p['label'] for p in presets])
+		order = {k: i for i, m in enumerate(MODE_GROUPS) for k in m[:2]}
+		for g in sorted(groups, key=lambda g: order.get(g.get('id'), len(MODE_GROUPS))):
+			name = next((m[2] for m in MODE_GROUPS if g.get('id') in m[:2]), 'Other')
+			for p in g.get('presetArray') or g.get('preset_array') or []:
+				if p.get('isVisible', p.get('is_visible', True)) is not False:
+					modes.append({'value': str(p.get('id')), 'label': preset_name(p), 'group': name})
+		self._presets, self._modes = presets, modes
+		self._update(goproPresets=[p['label'] for p in presets], goproModes=modes)
 
 	def _poll(self):
 		now = time.monotonic()
@@ -473,6 +586,7 @@ class GoProWorker(threading.Thread):
 		if (self.state.get('error') or '').startswith('offline'):
 			self._update(error=None)
 		self._apply(st)
+		self._check_shutters(st)
 		status = st.get('status') or {}
 		pace = (status.get(str(ST_MIN_POLL)) or 0) / 1000.0
 		self._next_poll = time.monotonic() + max(self.POLL, pace)
@@ -485,7 +599,7 @@ class GoProWorker(threading.Thread):
 		res, fps, lens = g(settings, S_RESOLUTION), g(settings, S_FPS), g(settings, S_LENS)
 		if res is not None:
 			upd['resolution'] = str(res)
-			upd['resolutionOptions'] = [{'value': str(k), 'label': v} for k, v in RESOLUTIONS.items()]
+			upd['resolutionOptions'] = self._resolution_options()
 		if fps is not None:
 			upd['fps'] = _label(FPS, fps)
 			upd['fpsOptions'] = sorted(set(FPS.values()), key=float)
@@ -503,18 +617,24 @@ class GoProWorker(threading.Thread):
 		if g(settings, S_SHUTTER) is not None:
 			upd['shutter'] = _label(SHUTTERS, g(settings, S_SHUTTER))
 		if fps is not None:
-			upd['shutterOptions'] = sorted(shutters_for(float(_label(FPS, fps))), key=lambda v: -float(v[2:]))
+			speeds = self._shutters or shutters_for(float(_label(FPS, fps)), g(settings, S_ANTI_FLICKER) == 1)
+			upd['shutterOptions'] = sorted(speeds, key=lambda v: -float(v[2:]))
 		if g(settings, S_WB) is not None:
 			wb = _label(WBS, g(settings, S_WB))
 			upd['wb'] = int(wb) if wb.isdigit() else wb
 		self._anti_flicker = g(settings, S_ANTI_FLICKER)
+		self._ratio = g(settings, S_RATIO)
+		upd['goproAntiFlicker'] = {0: 60, 1: 50}.get(self._anti_flicker)
 		battery, remaining = g(status, ST_BATTERY), g(status, ST_REMAINING_VIDEO)
 		upd.update(battery=battery, remaining=remaining, overheating=bool(g(status, ST_OVERHEATING)),
 				   cold=bool(g(status, ST_COLD)))
 		active = g(status, ST_PRESET)
+		upd['goproMode'] = str(active) if active is not None else None
 		upd['goproPreset'] = next((p['label'] for p in self._presets if p['id'] == active), None)
 		# On a photo or time lapse preset, REC takes no video: the panel says so.
 		upd['goproNotVideo'] = self._other_presets.get(active) if upd['goproPreset'] is None else None
+		if upd['goproNotVideo'] is not None and 'fps' in upd:
+			upd['fps'] = None   # a time lapse or photo mode has no frame rate (the setting keeps a stale value)
 		rec = bool(g(status, ST_ENCODING))
 		if self.live_mode:   # the camera "records" its livestream: not a take
 			upd.update(self._live_status(g(status, ST_PRESET_GROUP)))
@@ -609,6 +729,9 @@ class GoProWorker(threading.Thread):
 					self._start_live()
 				else:
 					self.exit_live()
+			elif kind == 'antiflicker':
+				self._set_anti_flicker(args[0])
+				self._next_poll = 0.0
 			elif kind == 'live_ready':
 				self._live_ready(*args)
 			# the others: nothing to do on a GoPro
@@ -621,7 +744,7 @@ class GoProWorker(threading.Thread):
 	def _what(kind, args):
 		if kind == 'set':
 			return 'set ' + args[0]
-		return {'stream': 'live view', 'live_ready': 'live view'}.get(kind, kind)
+		return {'stream': 'live view', 'live_ready': 'live view', 'antiflicker': 'anti-flicker'}.get(kind, kind)
 
 	# --- live view ------------------------------------------------------------------
 
@@ -770,6 +893,11 @@ class GoProWorker(threading.Thread):
 				self.manager._log('{}: anti-flicker set to {} for {} fps'.format(
 					self._label(), 'PAL (50 Hz)' if want else 'NTSC (60 Hz)', fps))
 		shutter, fps_before = self.state.get('shutter'), self.state.get('fps')
+		if param == 'resolution' and self._ratio is not None:
+			target = _option(RESOLUTIONS, value)
+			rid = RATIO_IDS.get(resolution_parts(RESOLUTIONS[target])[1])
+			if rid is not None and rid != self._ratio:
+				return self._set_resolution_and_ratio(target, rid, shutter, fps_before)
 		try:
 			c.get('/gopro/camera/setting', setting=setting, option=_option(options, value))
 			if param in ('fps', 'resolution'):
@@ -781,6 +909,87 @@ class GoProWorker(threading.Thread):
 					value, ' (it offers: {})'.format(', '.join(allowed)) if allowed else ''))
 			raise
 
+	def _set_resolution_and_ratio(self, target, rid, shutter, fps_before):
+		"""A resolution of another aspect ratio: the ratio first (the camera then
+		picks a resolution and frame rate of its own), the resolution, then the frame
+		rate back as it was, and the shutter angle."""
+		c = self.client
+		ratio = next(k for k, v in RATIO_IDS.items() if v == rid)
+
+		def send(setting, option, what):
+			try:
+				c.get('/gopro/camera/setting', setting=setting, option=option)
+			except api.ApiError as e:
+				if e.status == 403:
+					allowed = _allowed(e)
+					raise ValueError('the camera refuses {} here{}'.format(
+						what, ' (it offers: {})'.format(', '.join(allowed)) if allowed else ''))
+				raise
+
+		def fps_now():
+			settings = (c.get('/gopro/camera/state') or {}).get('settings') or {}
+			return _label(FPS, settings.get(str(S_FPS))) if settings.get(str(S_FPS)) is not None else None
+
+		send(S_RATIO, rid, ratio)
+		self._ratio = rid
+		try:
+			send(S_RESOLUTION, target, RESOLUTIONS[target])
+		except ValueError:
+			# The frame rate the camera picked can rule the resolution out (4K 4:3 at
+			# 120 fps): the frame rate back first, then the resolution again.
+			if not fps_before or fps_now() == fps_before:
+				raise
+			try:
+				self._set('fps', fps_before)
+			except (api.ApiError, ValueError):
+				pass
+			send(S_RESOLUTION, target, RESOLUTIONS[target])
+		fps_now = fps_now()
+		note = ''
+		if fps_before and fps_now and fps_now != fps_before:
+			try:
+				self._set('fps', fps_before)
+				fps_now = fps_before
+			except (api.ApiError, ValueError) as e:
+				note = ' ({} fps not available: {})'.format(fps_before, e)
+		self.manager._log('{}: {} {}, {} fps{}'.format(self._label(), resolution_parts(RESOLUTIONS[target])[0],
+															ratio, fps_now, note))
+		self._keep_shutter_angle(shutter, fps_before, fps_now)
+
+	def _set_anti_flicker(self, hz):
+		"""50 Hz (PAL) or 60 Hz (NTSC). It decides which frame rates exist: if the
+		camera moves the frame rate with it, the shutter angle is kept."""
+		hz = int(hz)
+		if hz not in (50, 60):
+			raise ValueError('50 or 60 Hz')
+		if self.state.get('goproEasy'):
+			raise ValueError(EASY)
+		if self.state['recording']:
+			raise ValueError('not while it records')
+		if self.live_mode:
+			raise ValueError('not during the live view (stop it first)')
+		c = self.client
+		before = (c.get('/gopro/camera/state') or {}).get('settings') or {}
+		shutter = _label(SHUTTERS, before.get(str(S_SHUTTER))) if before.get(str(S_SHUTTER)) is not None else None
+		fps_before = _label(FPS, before.get(str(S_FPS))) if before.get(str(S_FPS)) is not None else None
+		try:
+			c.get('/gopro/camera/setting', setting=S_ANTI_FLICKER, option=1 if hz == 50 else 0)
+		except api.ApiError as e:
+			if e.status == 403:
+				raise ValueError('the camera refuses {} Hz in this mode'.format(hz))
+			raise
+		self._anti_flicker = 1 if hz == 50 else 0
+		after = (c.get('/gopro/camera/state') or {}).get('settings') or {}
+		fps_after = _label(FPS, after.get(str(S_FPS))) if after.get(str(S_FPS)) is not None else None
+		msg = '{}: anti-flicker {} Hz'.format(self._label(), hz)
+		if fps_before and fps_after and fps_after != fps_before:
+			msg += ', frame rate {} -> {} fps'.format(fps_before, fps_after)
+		self.manager._log(msg)
+		# the frame rate moved, or (at 24 fps, which both have) the speeds offered
+		# changed: either way the camera drops the shutter, so keep its angle
+		if fps_before and fps_after and (fps_after != fps_before or after.get(str(S_SHUTTER)) != before.get(str(S_SHUTTER))):
+			self._keep_shutter_angle(shutter, fps_before, fps_after)
+
 	def _set_exposure(self, param, value):
 		"""ISO, shutter, white balance: Protune settings, nearest value. ISO is a
 		range on a GoPro (min, max): both set to one value fix it."""
@@ -790,7 +999,7 @@ class GoProWorker(threading.Thread):
 			raise ValueError('not while it records')
 		table = {'iso': ISOS, 'shutter': SHUTTERS, 'wb': WBS}[param]
 		fps = float(self.state['fps']) if self.state.get('fps') else None
-		option = _nearest(table, value, fps)
+		option = _nearest(table, value, fps, self._shutter_choices(fps) if table is SHUTTERS else None)
 		if param == 'iso':
 			# min must stay at or below max: max first when raising, min first when
 			# lowering. The current range may be 'Auto' or '100-1600': try one
@@ -811,9 +1020,13 @@ class GoProWorker(threading.Thread):
 		if not (isinstance(shutter, str) and shutter.startswith('1/') and fps_before and fps_after):
 			return
 		angle = 360.0 * float(fps_before) / float(shutter[2:])
-		option = _nearest(SHUTTERS, '{:g}°'.format(angle), float(fps_after))
+		text = '{:g}°'.format(angle)
+		# what the camera listed is for the old frame rate: computed for the new one,
+		# and if refused, the nearest of what the camera offers
+		option = _nearest(SHUTTERS, text, float(fps_after), shutters_for(float(fps_after), self._anti_flicker == 1))
 		try:
-			self._send_setting(S_SHUTTER, option, SHUTTERS)
+			self._send_setting(S_SHUTTER, option, SHUTTERS,
+							   retry=lambda offered: _nearest(SHUTTERS, text, float(fps_after), offered))
 		except (api.ApiError, ValueError) as e:
 			self._error('shutter back to Auto after the change: could not set {} again ({})'.format(SHUTTERS[option], e))
 			return
@@ -840,13 +1053,20 @@ class GoProWorker(threading.Thread):
 			raise
 
 	def _load_preset(self, name):
-		p = next((p for p in self._presets if p['label'] == name or str(p['id']) == str(name)), None)
+		"""A preset (capture mode) by name or id: video presets first, then the
+		time lapse and photo ones."""
+		name = str(name)
+		pool = [{'id': p['id'], 'label': p['label']} for p in self._presets] + \
+			[{'id': m['value'], 'label': m['label']} for m in self._modes]
+		p = next((p for p in pool if str(p['id']) == name), None) or next((p for p in pool if p['label'] == name), None)
 		if p is None:
 			raise ValueError('no preset {!r} on this camera'.format(name))
 		if self.state['recording']:
 			raise ValueError('not while it records')
+		if self.live_mode:
+			raise ValueError('not during the live view (stop it first)')
 		self.client.get('/gopro/camera/presets/load', id=p['id'])
-		self.manager._log('{}: preset {}'.format(self._label(), p['label']))
+		self.manager._log('{}: mode {}'.format(self._label(), p['label']))
 
 	def presets(self):
 		"""For the panel's preset list: names, and the active one."""

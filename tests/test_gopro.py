@@ -246,16 +246,119 @@ class GoProTest(unittest.TestCase):
 		r = self.rig()
 		self.online(r)
 		w = r.manager._worker(r.id)
-		# 1/24 at 25 fps: the camera refuses it and offers Auto and 1/50
+		# 1/24 at 25 fps: the camera refuses it and offers Auto, 1/25, 1/50...
 		w._send_setting(gopro.S_SHUTTER, 3, gopro.SHUTTERS,
 						retry=lambda offered: gopro._nearest(gopro.SHUTTERS, '1/24', 25, offered))
-		self.assertEqual(r.mock('stats')['settings']['145'], 7)
+		self.assertEqual(gopro.SHUTTERS[r.mock('stats')['settings']['145']], '1/25')
+
+	def test_the_shutter_menu_lists_what_the_camera_offers(self):
+		r = self.rig()
+		self.online(r)
+		# 25 fps on 50 Hz: 1/25, 1/50, 1/100...
+		self.assertTrue(wait(lambda: '1/50' in r.state()['shutterOptions']), r.state()['shutterOptions'])
+		self.assertNotIn('1/48', r.state()['shutterOptions'])
+		# 24 fps on 50 Hz: a HERO13 still offers the 25 fps speeds, not 1/48
+		r.manager.set_param(r.id, 'fps', '24')
+		self.assertTrue(wait(lambda: r.state()['fps'] == '24'), r.log())
+		time.sleep(0.5)
+		self.assertIn('1/50', r.state()['shutterOptions'])
+		self.assertNotIn('1/48', r.state()['shutterOptions'])
+		self.assertEqual(r.manager.set_param(r.id, 'shutter', '180°'), '1/50')
+		self.assertTrue(wait(lambda: r.state()['shutter'] == '1/50'), r.log())
+		# 24 fps on 60 Hz: 1/24, 1/48...
+		r.manager.handle_http('POST', '/api/cameras/{}/antiflicker'.format(r.id), b'{"hz": 60}')
+		self.assertTrue(wait(lambda: r.state()['goproAntiFlicker'] == 60), r.log())
+		self.assertTrue(wait(lambda: '1/48' in r.state()['shutterOptions']), r.state()['shutterOptions'])
+		self.assertNotIn('1/50', r.state()['shutterOptions'])
+		# the frame rate stays at 24, but the camera dropped the shutter: 180 degrees kept
+		self.assertTrue(wait(lambda: r.state()['shutter'] == '1/48'), r.log())
+		# whatever the camera lists is what the menu shows: it's read, not computed
+		r.mock('set', {'shutters': ['1/96', '1/192']})
+		r.manager.set_param(r.id, 'fps', '30')
+		self.assertTrue(wait(lambda: r.state()['shutterOptions'] == ['1/192', '1/96']), r.state()['shutterOptions'])
+		# no probe left set on the camera
+		self.assertNotIn(r.mock('stats')['settings']['145'], (3, 67))
 
 	def test_a_preset_is_switched(self):
 		r = self.rig()
 		self.online(r)
 		r.manager._worker(r.id).queue('preset', 'Protune 5600K 1-50')
 		self.assertTrue(wait(lambda: r.state()['goproPreset'] == 'Protune 5600K 1-50'))
+
+	def test_capture_modes_are_listed_and_switched(self):
+		r = self.rig()
+		self.online(r)
+		modes = r.state()['goproModes']
+		self.assertEqual([(m['group'], m['label']) for m in modes], [
+			('Video', 'Standard'), ('Video', 'Activity'), ('Video', 'Cinematic'), ('Video', 'Protune 5600K 1-50'),
+			('Time lapse', 'TimeWarp'), ('Time lapse', 'Time Lapse'), ('Photo', 'Photo'), ('Photo', 'Night Photo')])
+		self.assertEqual(r.state()['goproMode'], '0')
+		w = r.manager._worker(r.id)
+		w.queue('preset', '131073')   # Time Lapse, by its id (as the format panel sends it)
+		self.assertTrue(wait(lambda: r.state()['goproMode'] == '131073'), r.log())
+		self.assertEqual(r.state()['goproNotVideo'], 'Time Lapse')
+		self.assertIsNone(r.state()['fps'], 'no frame rate in a time lapse mode')
+		self.assertIn('mode Time Lapse', r.log())
+		w.queue('preset', '0')
+		self.assertTrue(wait(lambda: r.state()['goproMode'] == '0' and r.state()['goproNotVideo'] is None))
+		self.assertEqual(r.state()['fps'], '25')
+
+	def test_no_mode_change_while_recording(self):
+		r = self.rig()
+		self.online(r)
+		r.manager.record([r.id], True)
+		self.assertTrue(wait(lambda: r.state()['recording'] and not r.state()['recordPending']))
+		r.manager._worker(r.id).queue('preset', '65536')
+		self.assertTrue(wait(lambda: 'not while it records' in (r.state()['error'] or '')), r.log())
+		self.assertEqual(r.state()['goproMode'], '0')
+		r.manager.record([r.id], False)
+		self.assertTrue(wait(lambda: not r.state()['recording'] and not r.state()['recordPending']))
+
+	def test_resolutions_are_those_the_camera_supports_with_their_ratio(self):
+		r = self.rig()
+		self.online(r)
+		opts = {o['value']: o for o in r.state()['resolutionOptions']}
+		self.assertEqual(len(opts), 16, sorted(opts))
+		self.assertEqual((opts['1']['size'], opts['1']['ratio'], opts['1']['label']), ('4K', '16:9', '4K 16:9'))
+		self.assertEqual((opts['112']['size'], opts['112']['ratio']), ('4K', '4:3'))
+		self.assertEqual(opts['109']['ratio'], '9:16')
+		self.assertNotIn('18', opts, 'a resolution the camera does not list')
+
+	def test_a_resolution_of_another_ratio_sets_the_ratio_and_keeps_the_frame_rate(self):
+		r = self.rig()
+		self.online(r)
+		r.manager.handle_http('POST', '/api/cameras/{}/antiflicker'.format(r.id), b'{"hz": 60}')
+		self.assertTrue(wait(lambda: r.state()['fps'] == '30'))
+		r.manager.set_param(r.id, 'shutter', '1/60')
+		self.assertTrue(wait(lambda: r.state()['shutter'] == '1/60'))
+		r.manager.set_param(r.id, 'resolution', '112')   # 4K 4:3
+		self.assertTrue(wait(lambda: r.state()['resolution'] == '112'), r.log())
+		self.assertTrue(wait(lambda: r.state()['fps'] == '30' and r.state()['shutter'] == '1/60'), r.log())
+		self.assertEqual(r.mock('stats')['settings']['108'], 0)
+		self.assertIn('4K 4:3, 30 fps', r.log())
+		r.manager.set_param(r.id, 'resolution', '1')     # back to 4K 16:9
+		self.assertTrue(wait(lambda: r.state()['resolution'] == '1' and r.state()['fps'] == '30'), r.log())
+		self.assertEqual(r.mock('stats')['settings']['108'], 1)
+
+	def test_a_ratio_the_camera_refuses_is_reported(self):
+		r = self.rig()
+		self.online(r)
+		r.manager.set_param(r.id, 'resolution', '36')    # 4K 21:9
+		self.assertTrue(wait(lambda: 'refuses 21:9' in (r.state()['error'] or '')), r.log())
+		self.assertEqual(r.state()['resolution'], '1')
+
+	def test_anti_flicker_moves_the_frame_rate_and_keeps_the_shutter_angle(self):
+		r = self.rig()
+		self.online(r)
+		self.assertEqual(r.state()['goproAntiFlicker'], 50)
+		r.manager.set_param(r.id, 'shutter', '1/50')
+		self.assertTrue(wait(lambda: r.state()['shutter'] == '1/50'))
+		r.manager.handle_http('POST', '/api/cameras/{}/antiflicker'.format(r.id), b'{"hz": 60}')
+		self.assertTrue(wait(lambda: r.state()['goproAntiFlicker'] == 60 and r.state()['fps'] == '30'), r.log())
+		self.assertTrue(wait(lambda: r.state()['shutter'] == '1/60'), r.log())
+		self.assertIn('anti-flicker 60 Hz, frame rate 25 -> 30 fps', r.log())
+		r.manager.handle_http('POST', '/api/cameras/{}/antiflicker'.format(r.id), b'{"hz": 50}')
+		self.assertTrue(wait(lambda: r.state()['goproAntiFlicker'] == 50 and r.state()['fps'] == '25'), r.log())
 
 	def test_rec_and_stop(self):
 		r = self.rig()
@@ -309,10 +412,10 @@ class GoProTest(unittest.TestCase):
 		r = self.rig()
 		self.online(r)
 		self.assertIsNone(r.state()['goproNotVideo'])
-		self.assertNotIn('Simple Time Warp', r.state()['goproPresets'])
+		self.assertNotIn('TimeWarp', r.state()['goproPresets'])
 		with r.cam.lock:
 			r.cam.status[97] = 851968
-		self.assertTrue(wait(lambda: r.state()['goproNotVideo'] == 'Simple Time Warp'), r.state()['goproNotVideo'])
+		self.assertTrue(wait(lambda: r.state()['goproNotVideo'] == 'TimeWarp'), r.state()['goproNotVideo'])
 		self.assertIsNone(r.state()['goproPreset'])
 		r.manager._worker(r.id).queue('preset', 'Standard')
 		self.assertTrue(wait(lambda: r.state()['goproNotVideo'] is None and r.state()['goproPreset'] == 'Standard'))
