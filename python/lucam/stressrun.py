@@ -56,7 +56,8 @@ class StressRun:
 				raise ValueError('a stress test is already running')
 		m = self.manager
 		with m.lock:
-			workers = [w for w in m.workers.values() if w.state['active'] and w.state['online']]
+			workers = [w for w in m.workers.values() if w.state['active'] and w.state['online']
+					   and getattr(w, 'kind', '') != 'gopro']   # GoPros: not this API
 		if not workers:
 			raise ValueError('no armed camera is online')
 		self.stop.clear()

@@ -278,6 +278,69 @@ listener protects the phone for as long as LUCam runs and is connected to it.
   started with `--log`, the controller keeps the figures in
   `logs/*.requests.csv`.
 
+## GoPro cameras
+
+GoPros that can join an existing Wi-Fi network (HERO13 Black, HERO12 Black,
+Mission 1, Mission 1 Pro, MAX 2) can sit on the panel next to the iPhones, on the
+same network. HERO9 to HERO11 can't: they only offer their own hotspot.
+
+**Once per Mac.** Allow Bluetooth for the terminal app you run the setup from
+(System Settings > Privacy & Security > Bluetooth), then quit and reopen it. The
+first run asks before installing GoPro's SDK into `~/.lucam/gopro-venv` (it
+needs Python 3.11-3.13).
+
+**Pairing a GoPro (once per camera).** Over Bluetooth, GoPro's SDK gives the
+camera the Wi-Fi network and reads back the address and password of its HTTPS
+API. The camera keeps them across power cycles.
+
+1. Switch the GoPro on, near the Mac, on its main screen (not in a menu). Set
+   its controls to **Pro**: in Easy controls the camera refuses every setting
+   change (the panel then shows "Easy controls: settings locked") and has no
+   Protune presets.
+2. Start the controller as usual.
+3. Run, with the iPhones' network and a letter for the camera:
+
+   ```bash
+   python3 tools/gopro_setup.py --ssid "Set WiFi" --letter G
+   ```
+
+   It asks for the Wi-Fi password. With several GoPros on, `--identifier 1234`
+   picks one by the last 4 digits of its serial number (its Bluetooth name,
+   "GoPro 1234").
+4. It scans, joins (`joined Set WiFi`), prints the camera's address and adds it
+   to the controller. If the controller isn't running, it prints the address and
+   password instead: enter them under **Add GoPro** in *Add cameras*. The
+   password is kept in `cameras.json`.
+
+**Later.** The camera rejoins the network by itself when switched on. If its
+address changed, or to read its password again: `python3 tools/gopro_setup.py
+--letter G` (no `--ssid`). For another network, or after a camera reset: add
+`--ssid "Other WiFi" --force`. When something fails, the setup says which step
+and why (wrong password, network not seen, unsupported network type...);
+`--debug` shows everything the SDK does.
+
+**What the panel does with it.**
+
+- **REC/STOP**, including REC ALL, and its clip duration in the timecode column.
+- **Format**: resolution, plus its profile (Standard, HDR, Log) where the iPhones
+  have their colour space and its bit rate where they have their codec. **FPS**.
+  **Lens**: its field of view (Wide, Linear, SuperView...).
+- **Presets**: listed and switched from the expanded row. This is how ISO,
+  shutter, white balance and the rest of Protune are set: a GoPro's API has no
+  exposure settings, so save them in a preset on the camera ("Protune 5600K
+  1/50") and pick it here. Those fields are greyed out on a GoPro row, and the
+  global row leaves GoPros out of them (and out of the lens, given in mm there).
+- The **camera letter** is kept by the controller (a GoPro has no slate).
+- **Battery** and **recording time left** in the expanded row's Device line.
+- **Alarms**: a take started from the panel that stops without its STOP, a
+  recording GoPro unreachable for 10 s, a REC or STOP not carried out,
+  overheating, too cold, battery at 10 %.
+- On connecting, its **clock** is set to the Mac's (its clips' timecode) and its
+  auto power-off is set to never.
+
+A GoPro pushes nothing over Wi-Fi: its state is read every second (or as slowly
+as it asks). No live view for GoPros yet.
+
 ## Network interfaces
 
 With several network interfaces (Wi-Fi, Ethernet adapters, VPN), use the
@@ -404,6 +467,10 @@ python3 tools/mock_camera.py --count 3 --base-port 8081 --bonjour
 ```bash
 python3 server.py --config /tmp/test-cameras.json --open
 ```
+
+Simulated GoPros: `python3 tools/mock_gopro.py --count 2 --base-port 8181`
+(password `secret`), added with **Add GoPro** at `http://127.0.0.1:8181`. Tests:
+`python3 tests/test_engine.py` (iPhones) and `python3 tests/test_gopro.py`.
 
 The first command starts three simulated cameras (registered with Bonjour). The
 second runs the controller with a separate camera list. Then add the mocks

@@ -220,6 +220,11 @@ h1 .ver { font-size: 11px; font-weight: 400; color: var(--muted); margin-left: 4
 			<button class="btn" id="scanBtn">Scan subnet</button>
 			<span class="hint" id="discStatus"></span>
 		</div>
+		<div class="addbar">
+			<input class="addr" id="addGoProAddr" placeholder="GoPro IP, from tools/gopro_setup.py (uses https)" autocomplete="off" spellcheck="false">
+			<input class="nm" id="addGoProPass" type="password" placeholder="GoPro password" autocomplete="off">
+			<button class="btn" id="addGoProBtn">Add GoPro</button>
+		</div>
 		<div class="found" id="found"></div>
 	</section>
 
@@ -369,6 +374,10 @@ function zoomFactor(mm, main) {
 }
 
 function lensOptions(cams) {
+	// a GoPro's lenses are fields of view (Wide, Linear...), not focal lengths
+	if (cams.length === 1 && cams[0].kind === 'gopro')
+		return [{ header: 'Field of view' }, ...(cams[0].lensOptions || []).map(n => ({ value: n, label: n }))];
+	cams = cams.filter(c => c.kind !== 'gopro');
 	const opts = cams.flatMap(c => c.lensOptions || []);
 	if (!opts.length) return [];
 	const main = cams.map(c => c.lensMain).find(Boolean);
@@ -457,7 +466,9 @@ function renderGlobal() {
 	g.arm.className = 'arm' + (armed.length && armed.length === cams.length ? ' on' : armed.length ? ' some' : '');
 	g.meta.textContent = armed.length + ' of ' + cams.length + ' armed';
 	for (const p of GLOBAL_PARAMS) {
-		const vals = armed.map(c => c[p]).filter(v => v !== null && v !== undefined);
+		// cameras that lack the field (a GoPro's ISO...) or name it differently (its lens) don't count
+		const takes = armed.filter(c => !(c.unsupported || []).includes(p) && !(p === 'lens' && c.kind === 'gopro'));
+		const vals = takes.map(c => c[p]).filter(v => v !== null && v !== undefined);
 		const allSame = vals.length && vals.every(v => same(v, vals[0]));
 		if (p === 'iris') {
 			// only cameras with a controllable iris take part
@@ -470,7 +481,7 @@ function renderGlobal() {
 			g.iris.input.placeholder = iv.length && !same1 ? 'mixed' : '—';
 			continue;
 		}
-		g[p].set(allSame ? vals[0] : (vals.length ? '' : ''), unionOptions(p, armed), { title: allSame ? '' : 'Mixed values — type or pick one to override all armed cameras' });
+		g[p].set(allSame ? vals[0] : (vals.length ? '' : ''), unionOptions(p, takes), { title: allSame ? '' : 'Mixed values — type or pick one to override all armed cameras' });
 		g[p].input.placeholder = vals.length && !allSame ? 'mixed' : '—';
 	}
 	const armedRec = armed.some(c => c.recording);
@@ -676,7 +687,8 @@ function buildExpand(r, cam) {
 	r.lutGroup = el('div', 'grp');
 	r.cleanGroup = el('div', 'grp');
 	r.monitorSwitches = {};
-	x.append(fg, el('span', 'sep'), ag, el('span', 'sep'), lg, el('span', 'row-break'), buildPresets(r, cam),
+	r.focusRow = [fg, el('span', 'sep'), ag, el('span', 'sep'), lg, el('span', 'row-break')];   // not on a GoPro
+	x.append(...r.focusRow, buildPresets(r, cam),
 		el('span', 'sep'), r.lutGroup, el('span', 'sep'), r.cleanGroup, el('span', 'sep'), buildDevice(r),
 		el('span', 'row-break'), buildLink(r));
 	r.expand = x;
@@ -729,6 +741,7 @@ function buildPresets(r, cam) {
 	});
 	const upload = btn('⬆ Upload…', 'Upload a preset file (.cset or .bmcpreset) to the camera', () => file.click());
 	r.presetButtons = [download, apply, del];
+	r.presetFileButtons = [download, del, save, upload];   // not on a GoPro: its presets can only be switched
 	r.presetAll = [r.presetSel, download, apply, del, save, upload];
 	g.append(el('span', 'lbl', 'Presets'), r.presetSel, download, apply, del, save, upload, file);
 	return g;
@@ -752,12 +765,13 @@ function buildLink(r) {
 function linkText(cam) {
 	const parts = [];
 	const since = cam.listenSince ? new Date(cam.listenSince * 1000).toLocaleTimeString() : '';
-	if (cam.events === 'listening') parts.push('listening to the camera\'s events since ' + since);
+	if (cam.kind === 'gopro') parts.push('GoPro: asked for its state every second (GoPros don\'t push their changes)');
+	else if (cam.events === 'listening') parts.push('listening to the camera\'s events since ' + since);
 	else if (cam.events === 'lost') parts.push('event channel lost, reconnecting' + (cam.polled ? ': polled meanwhile' : ''));
 	else if (cam.events === 'none') parts.push('no event channel on this camera: it is polled, about 11 requests a second');
 	else parts.push('connecting');
 	if (cam.gaps) parts.push(cam.gaps + ' interruption' + (cam.gaps === 1 ? '' : 's') + ' (' + cam.gapSeconds + ' s in all)');
-	if (cam.answerMs != null) parts.push('answers in ' + cam.answerMs + ' ms (fastest ' + cam.baselineMs + ' ms)');
+	if (cam.answerMs != null) parts.push('answers in ' + cam.answerMs + ' ms' + (cam.baselineMs != null ? ' (fastest ' + cam.baselineMs + ' ms)' : ''));
 	parts.push(cam.requests + ' request' + (cam.requests === 1 ? '' : 's') + ' sent');
 	return parts.join(' · ');
 }
@@ -820,9 +834,11 @@ async function loadPresets(r) {
 	if (opts.length) r.presetSel.value = data.presets.includes(keep) ? keep : (data.active && data.presets.includes(data.active) ? data.active : data.presets[0]);
 	r.presetCount = opts.length;
 	for (const b of r.presetButtons) b.disabled = !opts.length;
+	for (const b of r.presetFileButtons) b.hidden = r.cam.kind === 'gopro';
 }
 
 function renderExpand(r, cam) {
+	for (const e of r.focusRow) e.style.display = cam.kind === 'gopro' ? 'none' : '';   // .grp sets display, so not `hidden`
 	const usable = cam.online && cam.focusControllable;
 	const lockSt = toggleState(cam, 'focuslock', !!cam.focusLocked);
 	const locked = r.lockShown = lockSt.value;
@@ -869,6 +885,12 @@ function resolutionName(cam, value) {
 	return o ? o.label.split(' · ')[0] || value : value;
 }
 function formatLabel(cam) {
+	if (cam.kind === 'gopro' && cam.goproNotVideo)   // a REC there takes no video
+		return '⚠ ' + cam.goproNotVideo + ' mode, not video';
+	if (cam.kind === 'gopro' && cam.goproEasy)   // its settings can't be changed
+		return '⚠ Easy controls: settings locked';
+	if (cam.kind === 'gopro')   // resolution · profile · bit rate
+		return [resolutionName(cam, cam.resolution), cam.colorspace, codecName(cam, cam.codec).replace(' bit rate', '')].filter(Boolean).join(' · ');
 	if (!cam.codec) return '';
 	return [codecName(cam, cam.codec), resolutionName(cam, cam.resolution), cam.colorspace].filter(Boolean).join(' · ');
 }
@@ -891,13 +913,14 @@ function showFormatPanel(anchor, cam) {
 		return sel;
 	};
 	const resSel = mkSelect('Resolution', cam.resolutionOptions || [], cam.resolution);
-	const codecSel = mkSelect('Codec', cam.codecOptions || [], cam.codec);
+	const gp = cam.kind === 'gopro';
+	const codecSel = mkSelect(gp ? 'Bit rate' : 'Codec', cam.codecOptions || [], cam.codec);
 	resSel.addEventListener('change', () => {
 		// the camera's codec list depends on resolution; it is refreshed after applying
 		codecSel.disabled = resSel.value !== cam.resolution;
 	});
 	const csOptions = (cam.colorspaceOptions || []).map(v => ({ value: v, label: v }));
-	const csSel = csOptions.length ? mkSelect('Colour space', csOptions, cam.colorspace) : null;
+	const csSel = csOptions.length ? mkSelect(gp ? 'Profile' : 'Colour space', csOptions, cam.colorspace) : null;
 	if (!csSel) p.append(el('div', 'hint', 'Colour space: not reported by this camera.'));
 	if (cam.liveMode) p.append(el('div', 'hint live', 'In live view: changes are saved and applied when the live view stops or REC starts.'));
 	const buttons = el('div', 'buttons');
@@ -944,7 +967,9 @@ function renderRow(r, cam) {
 	r.meta.classList.toggle('warn', slow || !!cam.polled);
 	r.meta.title = [cam.address, device, linkText(cam)].filter(Boolean).join(' · ');
 	r.link.textContent = linkText(cam);
-	r.device.textContent = device || (cam.online ? '…' : '–');
+	r.device.textContent = (device || (cam.online ? '…' : '–')) + (cam.kind === 'gopro' && cam.online
+		? (cam.battery != null ? ' · battery ' + cam.battery + '%' : '') + (cam.clipName ? ' · ' + cam.clipName + ' of recording' : '')
+		  + (cam.overheating ? ' · OVERHEATING' : '') + (cam.cold ? ' · TOO COLD' : '') : '');
 	const fresh = cam.error && (Date.now() / 1000 - cam.errorTime < 20);
 	const stop = cam.stopAlert;
 	if (stop) {
@@ -994,8 +1019,9 @@ function renderRow(r, cam) {
 	for (const [p, c] of Object.entries(r.ctl)) {
 		const pend = pendingFor(cam, p);
 		const key = UNSUPPORTED_KEY[p] || p;
-		let disabled = unsupported.has(key) || (!cam.online && cam[p] == null);
-		let title = unsupported.has(key) ? 'Not supported by this camera' : '';
+		const lacks = unsupported.has(key) || unsupported.has(p);
+		let disabled = lacks || (!cam.online && cam[p] == null);
+		let title = lacks ? (cam.kind === 'gopro' ? 'Not on a GoPro (set it in a Protune preset)' : 'Not supported by this camera') : '';
 		let showValue = false;
 		if (p === 'iris' && !disabled && !cam.irisControllable) {
 			// fixed-aperture iPhones still report their f-number
@@ -1004,7 +1030,7 @@ function renderRow(r, cam) {
 		} else if (p === 'iris' && cam.irisAuto) {
 			title = 'Iris is currently set by auto exposure';
 		}
-		const held = (p === 'wb' || p === 'tint') && cam.wbHold && cam.wbHold[p] != null;
+		const held = !!((p === 'wb' || p === 'tint') && cam.wbHold && cam.wbHold[p] != null);   // a boolean: toggle(x, undefined) flips
 		if (held) title = 'Held at ' + cam.wbHold[p] + (p === 'wb' ? 'K' : '') + ': restored if the phone changes it (auto WB or a preset releases it)';
 		c.classList.toggle('held', held);
 		c.set(pend ? pend.value : cam[p], optionsFor(p, cam), { pending: !!pend, disabled, title, showValue,
@@ -1163,6 +1189,12 @@ document.getElementById('addBtn').addEventListener('click', addCam);
 document.getElementById('addAddr').addEventListener('keydown', e => { if (e.key === 'Enter') addCam(); });
 document.getElementById('discBtn').addEventListener('click', () => act('/discover', { mode: 'bonjour' }));
 document.getElementById('scanBtn').addEventListener('click', () => act('/discover', { mode: 'scan' }));
+document.getElementById('addGoProBtn').addEventListener('click', () => {
+	const a = document.getElementById('addGoProAddr'), pw = document.getElementById('addGoProPass');
+	if (!a.value.trim()) { a.focus(); return; }
+	api('/cameras/addgopro', { address: a.value, password: pw.value })
+		.then(() => { a.value = ''; pw.value = ''; }).catch(e => toast(e.message));
+});
 function addCam() {
 	const a = document.getElementById('addAddr'), n = document.getElementById('addName');
 	if (!a.value.trim()) { a.focus(); return; }

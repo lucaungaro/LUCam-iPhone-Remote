@@ -20,7 +20,7 @@ import time
 import urllib.parse
 import uuid
 
-from . import __version__, api, discovery, events, filelog, livestream, stressrun
+from . import __version__, api, discovery, events, filelog, gopro, livestream, stressrun
 
 PARAMS = ('lens', 'iso', 'fps', 'shutter', 'wb', 'tint', 'letter', 'reel', 'codec', 'resolution', 'colorspace',
 		  'focus', 'autofocus', 'focusonce', 'focuslock', 'displaylut', 'cleanfeed', 'iris')
@@ -1816,6 +1816,10 @@ class CameraManager:
 		self.settings.update(cfg.get('settings', {}))
 		for cam in cfg.get('cameras', []):
 			try:
+				if cam.get('type') == 'gopro':
+					self._spawn_gopro(cam.get('id') or uuid.uuid4().hex[:8], cam['address'], cam.get('username', 'gopro'),
+									  cam['password'], cam.get('name', ''), cam.get('active', True), cam.get('letter', ''))
+					continue
 				self._spawn(cam.get('id') or uuid.uuid4().hex[:8], cam['address'],
 							cam.get('name', ''), cam.get('active', True),
 							cam.get('liveMode', False), cam.get('savedFormat'), cam.get('focusLocked', False),
@@ -1831,6 +1835,7 @@ class CameraManager:
 				'cameras': [{'id': w.state['id'],
 							 'address': w.state['address'] if w.resolved else w.typed_address,
 							 'name': w.state['name'], 'active': w.state['active'],
+							 **(w.config() if getattr(w, 'kind', '') == 'gopro' else {}),
 							 **({'liveMode': True, 'savedFormat': w.saved_format} if w.live_mode else {}),
 							 **({'focusLocked': True, 'focusHold': w.focus_hold} if w.focus_locked else {}),
 						 **({'wbHold': w.wb_hold} if w.wb_hold else {})}
@@ -1901,6 +1906,31 @@ class CameraManager:
 		w.start()
 		return w
 
+	def _spawn_gopro(self, cam_id, address, username, password, name='', active=True, letter=''):
+		w = gopro.GoProWorker(self, cam_id, address, username, password, name, active, letter)
+		with self.lock:
+			self.workers[cam_id] = w
+		w.start()
+		return w
+
+	def add_gopro(self, address, password, username='gopro', name='', letter=''):
+		"""A GoPro already on the network (see tools/gopro_setup.py): https://<its IP>,
+		with the password of its HTTPS API."""
+		address = address.strip()
+		if '://' not in address:
+			address = 'https://' + address
+		host_port = api.parse_address(address)[1:]
+		with self.lock:
+			for w in self.workers.values():
+				if api.parse_address(w.state['address'])[1:] == host_port:
+					raise ValueError('{} is already in the list'.format(w.state['address']))
+		if not password:
+			raise ValueError('a GoPro needs the password of its HTTPS API (from tools/gopro_setup.py)')
+		w = self._spawn_gopro(uuid.uuid4().hex[:8], address, username or 'gopro', password, name.strip(), True,
+							  letter.strip().upper())
+		self._save_later()
+		return w.state['id']
+
 	def add_camera(self, address, name=''):
 		candidates = api.address_candidates(address)
 		with self.lock:
@@ -1951,8 +1981,11 @@ class CameraManager:
 		if param not in PARAMS:
 			raise ValueError('unknown parameter ' + str(param))
 		with self.lock:
-			# a fixed-aperture camera just keeps its iris
+			# a fixed-aperture camera just keeps its iris; a GoPro has no iris, ISO, WB... and its
+			# lenses are fields of view, not focal lengths
 			skip = {k for k, w in self.workers.items() if param == 'iris' and not w.state.get('irisControllable')}
+			skip |= {k for k, w in self.workers.items() if getattr(w, 'kind', '') == 'gopro'
+					 and (param in gopro.UNSUPPORTED or param == 'lens')}
 		sent = {}
 		for cam_id in self.active_ids():
 			if cam_id not in skip:
@@ -2200,7 +2233,17 @@ class CameraManager:
 		def as_json(status, obj):
 			return status, 'application/json', json.dumps(obj).encode()
 		try:
-			client = self._worker(cam_id).client
+			w = self._worker(cam_id)
+			if getattr(w, 'kind', '') == 'gopro':
+				# a GoPro's presets are listed and switched; files are an iPhone app thing
+				if method == 'GET' and action is None:
+					names, active = w.presets()
+					return as_json(200, {'presets': names, 'active': active})
+				if method == 'POST' and action == 'apply':
+					w.queue('preset', str(json.loads(body.decode('utf-8') or '{}').get('name', '')).strip())
+					return as_json(200, {'ok': True})
+				raise ValueError('a GoPro\'s presets can only be switched from here')
+			client = w.client
 			if method == 'GET' and action is None:
 				return as_json(200, {'presets': client.presets(), 'active': client.active_preset()})
 			if method == 'GET' and action == 'download':
@@ -2254,6 +2297,9 @@ class CameraManager:
 			raise KeyError('no route')
 		if parts == ['cameras', 'add']:
 			return {'id': self.add_camera(p['address'], p.get('name', ''))}
+		if parts == ['cameras', 'addgopro']:
+			return {'id': self.add_gopro(p['address'], p.get('password', ''), p.get('username', 'gopro'),
+										 p.get('name', ''), p.get('letter', ''))}
 		if parts == ['discover']:
 			self.discover(p.get('mode', 'bonjour'))
 			return None

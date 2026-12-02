@@ -41,6 +41,7 @@ class ApiError(Exception):
 	def __init__(self, status, message):
 		super().__init__('HTTP {}: {}'.format(status, message) if status else message)
 		self.status = status
+		self.body = ''   # the whole answer of a refused request
 
 
 def parse_address(address):
@@ -118,13 +119,16 @@ class CameraClient:
 					if headers_out is not None:
 						headers_out.update(resp.headers.items())
 			except urllib.error.HTTPError as e:
-				detail = ''
+				body = ''
 				try:
-					detail = e.read().decode('utf-8', 'replace')[:200]
+					body = e.read().decode('utf-8', 'replace')
 				except Exception:
 					pass
+				detail = body[:200]
 				self._observe(sent_at, method, path, e.code, detail or str(e.reason), sent)
-				raise ApiError(e.code, detail or e.reason)
+				err = ApiError(e.code, detail or e.reason)
+				err.body = body
+				raise err
 			except (urllib.error.URLError, OSError) as e:
 				err = str(getattr(e, 'reason', e))
 				self._observe(sent_at, method, path, 0, err, sent)

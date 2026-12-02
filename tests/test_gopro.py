@@ -1,0 +1,239 @@
+#!/usr/bin/env python3
+"""Tests of the GoPro worker against a simulated GoPro (tools/mock_gopro.py).
+
+    python3 tests/test_gopro.py
+"""
+
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+import urllib.request
+
+ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+sys.path.insert(0, os.path.join(ROOT, 'python'))
+sys.path.insert(0, os.path.join(ROOT, 'tools'))
+
+import mock_gopro  # noqa: E402
+from lucam import CameraManager  # noqa: E402
+from lucam.gopro import GoProWorker  # noqa: E402
+
+# Shorter than on set, so the suite runs quickly.
+FAST = {'REC_GRACE': 0.3, 'REC_CONFIRM': 1.0, 'LOST_WHILE_RECORDING': 1.0, 'RETRY_OFFLINE': 0.3, 'POLL': 0.2}
+
+
+def wait(cond, timeout=6.0):
+	end = time.time() + timeout
+	while time.time() < end:
+		if cond():
+			return True
+		time.sleep(0.03)
+	return bool(cond())
+
+
+class Rig:
+	"""One simulated GoPro and a controller connected to it."""
+
+	def __init__(self, password='secret', config_path=None, **settings):
+		self.saved = {k: getattr(GoProWorker, k) for k in dict(FAST, **settings)}
+		for k, v in dict(FAST, **settings).items():
+			setattr(GoProWorker, k, v)
+		self.server, self.cam = mock_gopro.start(0, 'Mock', 'secret', host='127.0.0.1')
+		self.port = self.server.server_address[1]
+		self.manager = CameraManager(config_path=config_path, autosave=False)
+		self.manager.notify = False
+		self.id = self.manager.add_gopro('http://127.0.0.1:{}'.format(self.port), password, letter='g')
+
+	def close(self):
+		self.manager.shutdown()
+		self.server.shutdown()
+		self.server.server_close()
+		for k, v in self.saved.items():
+			setattr(GoProWorker, k, v)
+
+	def state(self):
+		return self.manager._worker(self.id).snapshot()
+
+	def mock(self, what, body=None):
+		req = urllib.request.Request('http://127.0.0.1:{}/mock/{}'.format(self.port, what),
+									 json.dumps(body or {}).encode(), method='POST')
+		with urllib.request.urlopen(req, timeout=3) as r:
+			return json.loads(r.read() or b'{}')
+
+	def log(self):
+		return ' | '.join(e['msg'] for e in self.manager.log)
+
+
+class GoProTest(unittest.TestCase):
+	def rig(self, **kw):
+		r = Rig(**kw)
+		self.addCleanup(r.close)
+		return r
+
+	def online(self, r):
+		self.assertTrue(wait(lambda: r.state()['online'] and r.state()['fps']), 'not online: ' + r.log())
+
+	def test_connects_and_shows_its_settings(self):
+		r = self.rig()
+		self.online(r)
+		s = r.state()
+		self.assertEqual((s['kind'], s['product'], s['letter']), ('gopro', 'HERO13 Black', 'G'))
+		self.assertEqual((s['resolution'], s['fps'], s['lens'], s['colorspace']), ('1', '25', 'Linear', 'Standard'))
+		self.assertEqual(s['battery'], 85)
+		self.assertIn('Protune 5600K 1-50', s['goproPresets'])
+		self.assertIn('iso', s['unsupported'])
+		stats = r.mock('stats')
+		self.assertEqual(stats['settings']['59'], 0, 'auto power-off should be set to never')
+		self.assertIsNotNone(stats['clock'], 'its clock should be set')
+
+	def test_settings_are_sent(self):
+		r = self.rig()
+		self.online(r)
+		for param, value in (('fps', '50'), ('lens', 'Wide'), ('resolution', '100'), ('colorspace', 'Log'), ('codec', '2')):
+			r.manager.set_param(r.id, param, value)
+		self.assertTrue(wait(lambda: (r.state()['fps'], r.state()['lens'], r.state()['resolution'],
+									  r.state()['colorspace'], r.state()['codec']) == ('50', 'Wide', '100', 'Log', '2')),
+						r.state())
+
+	def test_a_frame_rate_of_the_other_system_switches_the_anti_flicker(self):
+		r = self.rig()
+		self.online(r)
+		r.manager.set_param(r.id, 'fps', '30')   # the mock starts in PAL at 25
+		self.assertTrue(wait(lambda: r.state()['fps'] == '30'), r.state()['error'])
+		self.assertEqual(r.mock('stats')['settings']['134'], 0)
+		self.assertIn('anti-flicker set to NTSC', r.log())
+		r.manager.set_param(r.id, 'fps', '50')
+		self.assertTrue(wait(lambda: r.state()['fps'] == '50'), r.state()['error'])
+		self.assertEqual(r.mock('stats')['settings']['134'], 1)
+
+	def test_a_refused_value_lists_what_the_camera_offers(self):
+		from lucam import api, gopro
+		e = api.ApiError(403, '{"error": 3, "available_options": [{"display_name": "120", "id": 1}, {"displ')
+		e.body = '{"error": 3, "available_options": [{"display_name": "120", "id": 1}, {"display_name": "24", "id": 10}]}'
+		self.assertEqual(gopro._allowed(e), ['120', '24'])
+		self.assertEqual(gopro._allowed(api.ApiError(403, 'not json')), [])
+
+	def test_easy_controls_are_shown_and_explained(self):
+		r = self.rig()
+		self.online(r)
+		with r.cam.lock:
+			r.cam.settings[175] = 0
+		self.assertTrue(wait(lambda: r.state()['goproEasy']))
+		r.manager.set_param(r.id, 'fps', '50')
+		self.assertTrue(wait(lambda: 'Easy controls' in (r.state()['error'] or '')), r.state()['error'])
+		self.assertEqual(r.state()['fps'], '25')
+
+	def test_what_a_gopro_lacks_is_refused_and_skipped_by_the_global_row(self):
+		r = self.rig()
+		self.online(r)
+		r.manager.set_param(r.id, 'iso', '800')
+		self.assertTrue(wait(lambda: 'not available on a GoPro' in (r.state()['error'] or '')))
+		self.assertEqual(r.manager.set_global('iso', '800'), {})
+		self.assertEqual(r.manager.set_global('lens', '24'), {})
+		self.assertIn(r.id, r.manager.set_global('fps', '24'))
+
+	def test_a_preset_is_switched(self):
+		r = self.rig()
+		self.online(r)
+		r.manager._worker(r.id).queue('preset', 'Protune 5600K 1-50')
+		self.assertTrue(wait(lambda: r.state()['goproPreset'] == 'Protune 5600K 1-50'))
+
+	def test_rec_and_stop(self):
+		r = self.rig()
+		self.online(r)
+		r.manager.record([r.id], True)
+		self.assertTrue(wait(lambda: r.state()['recording'] and not r.state()['recordPending']))
+		self.assertTrue(wait(lambda: r.state()['timecode']), 'the clip duration should show')
+		r.manager.record([r.id], False)
+		self.assertTrue(wait(lambda: not r.state()['recording'] and not r.state()['recordPending']))
+		time.sleep(0.5)
+		self.assertIsNone(r.state()['stopAlert'])
+		self.assertNotIn('ALERT', r.log())
+
+	def test_a_take_of_ours_that_the_camera_stops_raises_the_alarm(self):
+		r = self.rig()
+		self.online(r)
+		r.manager.record([r.id], True)
+		self.assertTrue(wait(lambda: r.state()['recording'] and not r.state()['recordPending']))
+		time.sleep(0.5)
+		r.mock('stop')
+		self.assertTrue(wait(lambda: r.state()['stopAlert'] is not None))
+		self.assertEqual(r.state()['stopAlert']['kind'], 'stopped')
+		self.assertIn('ALERT', r.log())
+
+	def test_a_take_started_and_stopped_on_the_camera_is_not_an_alarm(self):
+		r = self.rig()
+		self.online(r)
+		r.mock('start')
+		self.assertTrue(wait(lambda: r.state()['recording']))
+		time.sleep(0.5)
+		r.mock('stop')
+		self.assertTrue(wait(lambda: not r.state()['recording']))
+		time.sleep(0.4)
+		self.assertIsNone(r.state()['stopAlert'])
+		self.assertIn('recording stopped on the camera', r.log())
+
+	def test_a_new_take_clears_the_last_stop_alarm(self):
+		r = self.rig()
+		self.online(r)
+		r.manager.record([r.id], True)
+		self.assertTrue(wait(lambda: r.state()['recording'] and not r.state()['recordPending']))
+		time.sleep(0.5)
+		r.mock('stop')
+		self.assertTrue(wait(lambda: 'RECORDING STOPPED' in (r.state()['error'] or '')))
+		r.manager.record([r.id], True)
+		self.assertTrue(wait(lambda: r.state()['recording'] and not r.state()['recordPending']))
+		self.assertIsNone(r.state()['error'])
+		self.assertIsNone(r.state()['stopAlert'])
+
+	def test_a_time_lapse_mode_is_named(self):
+		r = self.rig()
+		self.online(r)
+		self.assertIsNone(r.state()['goproNotVideo'])
+		self.assertNotIn('Simple Time Warp', r.state()['goproPresets'])
+		with r.cam.lock:
+			r.cam.status[97] = 851968
+		self.assertTrue(wait(lambda: r.state()['goproNotVideo'] == 'Simple Time Warp'), r.state()['goproNotVideo'])
+		self.assertIsNone(r.state()['goproPreset'])
+		r.manager._worker(r.id).queue('preset', 'Standard')
+		self.assertTrue(wait(lambda: r.state()['goproNotVideo'] is None and r.state()['goproPreset'] == 'Standard'))
+
+	def test_a_recording_camera_that_goes_away_raises_the_alarm(self):
+		r = self.rig()
+		self.online(r)
+		r.manager.record([r.id], True)
+		self.assertTrue(wait(lambda: r.state()['recording'] and not r.state()['recordPending']))
+		r.mock('set', {'deaf': True})
+		self.assertTrue(wait(lambda: (r.state()['stopAlert'] or {}).get('kind') == 'lost', 15), r.log())
+
+	def test_overheating_and_low_battery_raise_the_alarm(self):
+		r = self.rig()
+		self.online(r)
+		r.mock('set', {'overheating': 1, 'battery': 5})
+		self.assertTrue(wait(lambda: 'OVERHEATING' in r.log() and 'BATTERY LOW' in r.log()), r.log())
+
+	def test_a_wrong_password_is_reported(self):
+		r = self.rig(password='wrong')
+		self.assertTrue(wait(lambda: r.state()['error'] and '401' in r.state()['error'] or 'unauthorized' in (r.state()['error'] or '')),
+						r.state()['error'])
+		self.assertFalse(r.state()['online'])
+
+	def test_it_is_saved_and_loaded_back(self):
+		path = os.path.join(tempfile.mkdtemp(), 'cameras.json')
+		r = self.rig(config_path=path)
+		self.online(r)
+		r.manager.save()
+		with open(path) as f:
+			saved = json.load(f)['cameras'][0]
+		self.assertEqual((saved['type'], saved['username'], saved['password'], saved['letter']), ('gopro', 'gopro', 'secret', 'G'))
+		again = CameraManager(config_path=path, autosave=False)
+		self.addCleanup(again.shutdown)
+		w = again._worker(saved['id'])
+		self.assertEqual(w.kind, 'gopro')
+		self.assertTrue(wait(lambda: w.snapshot()['online']))
+
+
+if __name__ == '__main__':
+	unittest.main(verbosity=2)
