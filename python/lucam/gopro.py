@@ -33,6 +33,35 @@ from . import api
 # Setting and status numbers (Open GoPro, HERO12/13 Black).
 S_RESOLUTION, S_FPS, S_AUTO_OFF, S_LENS, S_BITRATE, S_PROFILE = 2, 3, 59, 121, 182, 184
 S_CONTROLS = 175   # 0 Easy (settings locked), 1 Pro
+# Protune exposure, not in GoPro's published API: what a HERO13 accepts (found by
+# asking each setting for a value it doesn't have; it answers with its options).
+S_ISO_MIN, S_ISO_MAX, S_SHUTTER, S_WB = 102, 13, 145, 115
+ISOS = {9: 'Auto', 8: '100', 7: '200', 2: '400', 4: '800', 1: '1600', 3: '3200', 0: '6400'}
+SHUTTERS = {0: 'Auto', 57: 'Auto Cinematic', 67: '1/8640', 56: '1/7680', 66: '1/7200', 51: '1/6400', 43: '1/6144',
+			55: '1/5760', 50: '1/4800', 42: '1/4608', 65: '1/4320', 31: '1/3840', 64: '1/3600', 30: '1/3200',
+			34: '1/3072', 54: '1/2880', 49: '1/2400', 41: '1/2304', 63: '1/2160', 24: '1/1920', 62: '1/1800',
+			29: '1/1600', 33: '1/1536', 53: '1/1440', 48: '1/1200', 40: '1/1152', 61: '1/1080', 23: '1/960',
+			60: '1/900', 28: '1/800', 32: '1/768', 27: '1/720', 47: '1/600', 39: '1/576', 59: '1/540', 22: '1/480',
+			58: '1/450', 21: '1/400', 25: '1/384', 20: '1/360', 46: '1/300', 38: '1/288', 18: '1/240', 17: '1/200',
+			16: '1/192', 15: '1/180', 45: '1/150', 37: '1/144', 13: '1/120', 12: '1/100', 11: '1/96', 10: '1/90',
+			44: '1/75', 36: '1/72', 8: '1/60', 7: '1/50', 6: '1/48', 52: '1/45', 35: '1/36', 5: '1/30', 4: '1/25',
+			3: '1/24'}
+# At a given frame rate the camera offers only these fractions of a frame
+# (360°, 240°, 180°, 120°...): at 30 fps 1/30, 1/45, 1/60 ... 1/7680, never 1/50.
+SHUTTER_FACTORS = (1, 1.5, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256)
+
+
+def shutters_for(fps):
+	"""The shutter speeds the camera offers at fps, fastest last (all of them if fps is unknown)."""
+	speeds = [v for v in SHUTTERS.values() if v.startswith('1/')]
+	if not fps:
+		return speeds
+	wanted = [fps * f for f in SHUTTER_FACTORS]
+	return [v for v in speeds if any(abs(float(v[2:]) - w) < 0.01 for w in wanted)] or speeds
+
+
+WBS = {0: 'Auto', 4: 'Native', 8: '2300', 9: '2800', 10: '3200', 5: '4000', 11: '4500', 12: '5000', 2: '5500',
+	   7: '6000', 3: '6500'}
 S_ANTI_FLICKER = 134   # 0 NTSC (60 Hz), 1 PAL (50 Hz): which frame rates exist
 PAL_FPS, NTSC_FPS = {'25', '50', '100', '200'}, {'30', '60', '120', '240'}   # 24 exists in both
 ST_OVERHEATING, ST_BUSY, ST_ENCODING, ST_DURATION = 6, 8, 10, 13
@@ -57,7 +86,7 @@ PRESET_TITLES = {0: 'Activity', 1: 'Standard', 2: 'Cinematic', 3: 'Photo', 4: 'L
 VIDEO_GROUP = 1000
 
 # What a GoPro row cannot show or set (keys as in the panel's 'unsupported' list).
-UNSUPPORTED = ['iso', 'shutter', 'wb', 'tint', 'iris', 'focus', 'reel', 'autofocus', 'displaylut', 'cleanfeed']
+UNSUPPORTED = ['tint', 'iris', 'focus', 'reel', 'autofocus', 'displaylut', 'cleanfeed']
 
 
 class GoProClient(api.CameraClient):
@@ -96,6 +125,42 @@ def _option(table, label):
 	if n in table:
 		return n
 	raise ValueError('unknown value {!r}'.format(label))
+
+
+def _numbers(table):
+	"""The numeric labels of a table, sorted: the panel's options."""
+	return sorted((v for v in table.values() if v.replace('1/', '', 1).isdigit()),
+				  key=lambda v: 1 / float(v[2:]) if v.startswith('1/') else float(v))
+
+
+def _nearest(table, value, fps=None, allowed=None):
+	"""The option of table nearest to value: '800', 'auto', '1/50', 1/50 as
+	'50', or a shutter angle ('180°', with the frame rate). Log scale: ISO and
+	shutter speeds go by stops."""
+	import math
+	text = str(value).strip().lower().replace(' ', '')
+	if table is SHUTTERS and allowed is None:
+		allowed = shutters_for(fps)
+	for k, v in table.items():   # as named: 'Auto', or a value this frame rate allows
+		if v.lower().replace(' ', '') == text and (allowed is None or v in allowed or not v.startswith('1/')):
+			return k
+	if table is SHUTTERS:
+		if text.endswith('°') or text.endswith('deg'):
+			angle = float(text.rstrip('°').replace('deg', ''))
+			if not fps or angle <= 0:
+				raise ValueError('a shutter angle needs the frame rate')
+			target = fps * 360.0 / angle
+		else:
+			target = float(text[2:] if text.startswith('1/') else text)
+	else:
+		target = float(text.rstrip('k'))
+	choices = {k: float(v[2:] if v.startswith('1/') else v) for k, v in table.items()
+			   if v.replace('1/', '', 1).isdigit() and (allowed is None or v in allowed)}
+	if target <= 0:
+		raise ValueError('unknown value {!r}'.format(value))
+	if table is WBS:
+		return min(choices, key=lambda k: abs(choices[k] - target))
+	return min(choices, key=lambda k: abs(math.log(choices[k] / target)))
 
 
 def _allowed(error):
@@ -174,6 +239,8 @@ class GoProWorker(threading.Thread):
 			'lensNative': True, 'fps': None, 'fpsOptions': [], 'resolution': None, 'resolutionOptions': [],
 			'codec': None, 'codecOptions': [{'value': str(k), 'label': v} for k, v in BITRATES.items()],
 			'colorspace': None, 'colorspaceOptions': list(PROFILES.values()), 'liveMode': False,
+			'iso': None, 'isoOptions': [int(v) for v in _numbers(ISOS)], 'shutter': None, 'shutterOptions': _numbers(SHUTTERS),
+			'wb': None, 'wbOptions': [int(v) for v in _numbers(WBS)],
 			'battery': None, 'remaining': None, 'overheating': False, 'cold': False,
 			'goproPresets': [], 'goproPreset': None, 'goproNotVideo': None, 'goproEasy': False,
 			'displayLuts': {}, 'cleanFeeds': {}, 'focusControllable': False, 'irisControllable': False,
@@ -207,6 +274,14 @@ class GoProWorker(threading.Thread):
 		self.commands.put(cmd)
 
 	def snap(self, param, value):
+		table = {'iso': ISOS, 'shutter': SHUTTERS, 'wb': WBS}.get(param)
+		if table is not None:
+			try:
+				fps = float(self.state['fps']) if self.state.get('fps') else None
+				label = table[_nearest(table, value, fps)]
+			except (TypeError, ValueError):
+				return value
+			return int(label) if param in ('iso', 'wb') and label.isdigit() else label
 		if param == 'fps':
 			opts = [float(f) for f in self.state['fpsOptions']] or [float(f) for f in FPS.values()]
 			try:
@@ -368,6 +443,17 @@ class GoProWorker(threading.Thread):
 		if g(settings, S_PROFILE) is not None:
 			upd['colorspace'] = _label(PROFILES, g(settings, S_PROFILE))
 		upd['goproEasy'] = g(settings, S_CONTROLS) == 0
+		lo, hi = g(settings, S_ISO_MIN), g(settings, S_ISO_MAX)
+		if lo is not None and hi is not None:   # one value, or the range it floats in
+			lo, hi = _label(ISOS, lo), _label(ISOS, hi)
+			upd['iso'] = (int(lo) if lo.isdigit() else lo) if lo == hi else '{}-{}'.format(lo, hi)
+		if g(settings, S_SHUTTER) is not None:
+			upd['shutter'] = _label(SHUTTERS, g(settings, S_SHUTTER))
+		if fps is not None:
+			upd['shutterOptions'] = sorted(shutters_for(float(_label(FPS, fps))), key=lambda v: -float(v[2:]))
+		if g(settings, S_WB) is not None:
+			wb = _label(WBS, g(settings, S_WB))
+			upd['wb'] = int(wb) if wb.isdigit() else wb
 		self._anti_flicker = g(settings, S_ANTI_FLICKER)
 		battery, remaining = g(status, ST_BATTERY), g(status, ST_REMAINING_VIDEO)
 		upd.update(battery=battery, remaining=remaining, overheating=bool(g(status, ST_OVERHEATING)),
@@ -458,10 +544,13 @@ class GoProWorker(threading.Thread):
 				self._update(online=False, connecting=True, error=None, errorTime=0)
 				self.manager._log('{}: reconnecting'.format(self._label()))
 				self._next_poll = 0.0
+			elif kind == 'autowb':
+				self._set_exposure('wb', 'Auto')
+				self._next_poll = 0.0
 			elif kind == 'stream':
 				if args and args[0]:
 					raise ValueError('no live view for GoPros yet')
-			# 'autowb' and the others: nothing to do on a GoPro
+			# the others: nothing to do on a GoPro
 		except api.ApiError as e:
 			self._error('{} failed ({})'.format(kind if kind != 'set' else 'set ' + args[0], e))
 		except (ValueError, TypeError) as e:
@@ -473,6 +562,8 @@ class GoProWorker(threading.Thread):
 			self._update(letter=str(value).strip().upper() or None)
 			self.manager._save_later()
 			return
+		if param in ('iso', 'shutter', 'wb'):
+			return self._set_exposure(param, value)
 		table = {'fps': (S_FPS, FPS), 'resolution': (S_RESOLUTION, RESOLUTIONS), 'lens': (S_LENS, LENSES),
 				 'codec': (S_BITRATE, BITRATES), 'colorspace': (S_PROFILE, PROFILES)}.get(param)
 		if table is None:
@@ -482,6 +573,7 @@ class GoProWorker(threading.Thread):
 		setting, options = table
 		if self.state.get('goproEasy'):
 			raise ValueError(EASY)
+		fps = None
 		if param == 'fps':
 			# 25/50 fps exist only with the anti-flicker on PAL (50 Hz), 30/60 only on NTSC.
 			fps = _label(FPS, _option(FPS, value))
@@ -491,13 +583,74 @@ class GoProWorker(threading.Thread):
 				self._anti_flicker = want
 				self.manager._log('{}: anti-flicker set to {} for {} fps'.format(
 					self._label(), 'PAL (50 Hz)' if want else 'NTSC (60 Hz)', fps))
+		shutter, fps_before = self.state.get('shutter'), self.state.get('fps')
 		try:
 			c.get('/gopro/camera/setting', setting=setting, option=_option(options, value))
+			if param in ('fps', 'resolution'):
+				self._keep_shutter_angle(shutter, fps_before, fps if param == 'fps' else fps_before)
 		except api.ApiError as e:
 			if e.status == 403:   # the camera lists what this mode and format allow
 				allowed = _allowed(e)
 				raise ValueError('the camera refuses {} here{}'.format(
 					value, ' (it offers: {})'.format(', '.join(allowed)) if allowed else ''))
+			raise
+
+	def _set_exposure(self, param, value):
+		"""ISO, shutter, white balance: Protune settings, nearest value. ISO is a
+		range on a GoPro (min, max): both set to one value fix it."""
+		if self.state.get('goproEasy'):
+			raise ValueError(EASY)
+		if self.state['recording']:
+			raise ValueError('not while it records')
+		table = {'iso': ISOS, 'shutter': SHUTTERS, 'wb': WBS}[param]
+		fps = float(self.state['fps']) if self.state.get('fps') else None
+		option = _nearest(table, value, fps)
+		if param == 'iso':
+			# min must stay at or below max: max first when raising, min first when
+			# lowering. The current range may be 'Auto' or '100-1600': try one
+			# order, then the other.
+			try:
+				for setting in (S_ISO_MAX, S_ISO_MIN):
+					self._send_setting(setting, option, ISOS)
+			except ValueError:
+				for setting in (S_ISO_MIN, S_ISO_MAX):
+					self._send_setting(setting, option, ISOS)
+		else:
+			self._send_setting({'shutter': S_SHUTTER, 'wb': S_WB}[param], option, table,
+							   retry=lambda offered: _nearest(table, value, fps, offered))
+
+	def _keep_shutter_angle(self, shutter, fps_before, fps_after):
+		"""A frame rate or resolution change puts the camera's shutter back to
+		Auto: set the same angle again (1/60 at 30 fps, 180 degrees, gives 1/50 at 25)."""
+		if not (isinstance(shutter, str) and shutter.startswith('1/') and fps_before and fps_after):
+			return
+		angle = 360.0 * float(fps_before) / float(shutter[2:])
+		option = _nearest(SHUTTERS, '{:g}°'.format(angle), float(fps_after))
+		try:
+			self._send_setting(S_SHUTTER, option, SHUTTERS)
+		except (api.ApiError, ValueError) as e:
+			self._error('shutter back to Auto after the change: could not set {} again ({})'.format(SHUTTERS[option], e))
+			return
+		if SHUTTERS[option] != shutter:
+			self.manager._log('{}: shutter {} at {} fps ({:g}°)'.format(self._label(), SHUTTERS[option], fps_after, angle))
+
+	def _send_setting(self, setting, option, table, retry=None):
+		"""retry(offered labels) -> another option, when the camera refuses this one."""
+		try:
+			self.client.get('/gopro/camera/setting', setting=setting, option=option)
+		except api.ApiError as e:
+			if e.status == 403:
+				offered = [a for a in _allowed(e) if a in table.values()]
+				if retry and offered:
+					try:
+						other = retry(offered)
+					except ValueError:
+						other = None
+					if other is not None and other != option:
+						return self._send_setting(setting, other, table)
+				allowed = _allowed(e)
+				raise ValueError('the camera refuses {} here{}'.format(
+					table.get(option, option), ' (it offers: {})'.format(', '.join(allowed)) if allowed else ''))
 			raise
 
 	def _load_preset(self, name):

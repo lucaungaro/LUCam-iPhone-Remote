@@ -254,7 +254,7 @@ const PARAMS = {
 	iso:    { opts: 'isoOptions' },
 	fps:    { opts: 'fpsOptions' },
 	shutter:{ opts: 'shutterOptions' },
-	wb:     { step: 100, presets: [2700, 3200, 4000, 4300, 5000, 5600, 6500, 7500] },
+	wb:     { step: 100, opts: 'wbOptions', presets: [2700, 3200, 4000, 4300, 5000, 5600, 6500, 7500] },   // a GoPro has its own list
 	tint:   { step: 1, presets: [-20, -10, 0, 10, 20] },
 };
 const GLOBAL_PARAMS = ['reel', 'lens', 'iris', 'iso', 'fps', 'shutter', 'wb', 'tint'];
@@ -1021,7 +1021,7 @@ function renderRow(r, cam) {
 		const key = UNSUPPORTED_KEY[p] || p;
 		const lacks = unsupported.has(key) || unsupported.has(p);
 		let disabled = lacks || (!cam.online && cam[p] == null);
-		let title = lacks ? (cam.kind === 'gopro' ? 'Not on a GoPro (set it in a Protune preset)' : 'Not supported by this camera') : '';
+		let title = lacks ? (cam.kind === 'gopro' ? 'Not on a GoPro' : 'Not supported by this camera') : '';
 		let showValue = false;
 		if (p === 'iris' && !disabled && !cam.irisControllable) {
 			// fixed-aperture iPhones still report their f-number

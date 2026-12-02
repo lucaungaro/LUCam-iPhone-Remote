@@ -34,7 +34,8 @@ class GoPro:
 	def __init__(self, name, password):
 		self.name, self.password = name, password
 		self.lock = threading.Lock()
-		self.settings = {2: 1, 3: 9, 59: 4, 121: 4, 182: 1, 184: 0, 175: 1, 134: 1}   # 4K, 25, auto-off 5 min, Linear, High, Standard, Pro controls
+		self.settings = {2: 1, 3: 9, 59: 4, 121: 4, 182: 1, 184: 0, 175: 1, 134: 1,
+						 102: 9, 13: 9, 145: 0, 115: 0}   # ISO min/max Auto, shutter Auto, WB Auto   # 4K, 25, auto-off 5 min, Linear, High, Standard, Pro controls
 		self.status = {6: 0, 8: 0, 10: 0, 13: 0, 35: 7200, 60: 1000, 70: 85, 82: 1, 85: 0, 97: 0}
 		self.rec_start = 0.0
 		self.deaf = False
@@ -123,6 +124,16 @@ def make_handler(cam, verbose):
 					if cam.settings[175] == 0 and int(q['setting']) != 175:   # Easy controls: as a HERO13 answers
 						return self._send(403, {'error': 1, 'option_id': int(q['option']),
 												'setting_id': int(q['setting']), 'available_options': []})
+					# as a HERO13: ISO min never above ISO max (9 = Auto)
+					iso = {8: 100, 7: 200, 2: 400, 4: 800, 1: 1600, 3: 3200, 0: 6400}
+					sid, opt = int(q['setting']), int(q['option'])
+					lo, hi = (opt, cam.settings[13]) if sid == 102 else (cam.settings[102], opt) if sid == 13 else (None, None)
+					if lo in iso and hi in iso and iso[lo] > iso[hi]:
+						return self._send(403, {'error': 3, 'option_id': opt, 'setting_id': sid, 'available_options': []})
+					# as a HERO13: no shutter slower than a frame (1/24 at 25 fps)
+					if sid == 145 and opt == 3 and cam.settings[3] != 10:
+						return self._send(403, {'error': 3, 'option_id': 3, 'setting_id': 145, 'available_options': [
+							{'display_name': 'Auto', 'id': 0}, {'display_name': '1/50', 'id': 7}]})
 					# as a HERO13: 25/50 fps need anti-flicker PAL (1), 30/60 NTSC (0)
 					pal, ntsc = {9: '25', 6: '50', 2: '100'}, {8: '30', 5: '60', 1: '120'}
 					if int(q['setting']) == 3 and int(q['option']) in (ntsc if cam.settings[134] else pal):
@@ -130,6 +141,8 @@ def make_handler(cam, verbose):
 						return self._send(403, {'error': 3, 'option_id': int(q['option']), 'setting_id': 3,
 												'available_options': [{'display_name': v, 'id': k} for k, v in offer.items()]})
 					cam.settings[int(q['setting'])] = int(q['option'])
+					if int(q['setting']) in (2, 3):   # as a HERO13: frame rate or resolution -> shutter Auto
+						cam.settings[145] = 0
 				return self._send(200, {})
 			if p == '/gopro/camera/presets/get':
 				# as a HERO13 sends them: names for the groups and titles of other modes

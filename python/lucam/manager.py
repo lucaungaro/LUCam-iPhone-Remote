@@ -1981,8 +1981,8 @@ class CameraManager:
 		if param not in PARAMS:
 			raise ValueError('unknown parameter ' + str(param))
 		with self.lock:
-			# a fixed-aperture camera just keeps its iris; a GoPro has no iris, ISO, WB... and its
-			# lenses are fields of view, not focal lengths
+			# a fixed-aperture camera just keeps its iris; a GoPro has no iris, tint or focus, and
+			# its lenses are fields of view, not focal lengths
 			skip = {k for k, w in self.workers.items() if param == 'iris' and not w.state.get('irisControllable')}
 			skip |= {k for k, w in self.workers.items() if getattr(w, 'kind', '') == 'gopro'
 					 and (param in gopro.UNSUPPORTED or param == 'lens')}

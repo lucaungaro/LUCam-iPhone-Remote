@@ -325,11 +325,23 @@ and why (wrong password, network not seen, unsupported network type...);
 - **Format**: resolution, plus its profile (Standard, HDR, Log) where the iPhones
   have their colour space and its bit rate where they have their codec. **FPS**.
   **Lens**: its field of view (Wide, Linear, SuperView...).
-- **Presets**: listed and switched from the expanded row. This is how ISO,
-  shutter, white balance and the rest of Protune are set: a GoPro's API has no
-  exposure settings, so save them in a preset on the camera ("Protune 5600K
-  1/50") and pick it here. Those fields are greyed out on a GoPro row, and the
-  global row leaves GoPros out of them (and out of the lens, given in mm there).
+- **ISO, shutter, white balance**: its Protune settings (Pro controls). A
+  GoPro takes fewer values than an iPhone, and gets the nearest one:
+  - ISO 100 to 6400 in whole stops, or Auto. A GoPro sets an ISO range: LUCam
+    sets both ends to the value, which fixes it; a range set on the camera
+    shows as "100-1600".
+  - Shutter: only fractions of a frame at the current frame rate (at 25 fps
+    1/25, 1/50, 1/75, 1/100...; at 30 fps 1/30, 1/45, 1/60...), or Auto. A
+    shutter angle from the global row becomes the matching speed.
+  - White balance: Auto, Native, or 2300, 2800, 3200, 4000, 4500, 5000, 5500,
+    6000, 6500 K (5600 K gives 5500 K). AWB sets it to Auto.
+
+  These settings are not in GoPro's published API: tested on a HERO13 Black.
+  Tint and iris don't exist on a GoPro (fixed aperture), nor does focus: those
+  fields are greyed out, and the global row leaves GoPros out of them (and out of
+  the lens, given in mm there).
+- **Presets**: listed and switched from the expanded row, for the rest of
+  Protune (colour, sharpness, exposure compensation...).
 - The **camera letter** is kept by the controller (a GoPro has no slate).
 - **Battery** and **recording time left** in the expanded row's Device line.
 - **Alarms**: a take started from the panel that stops without its STOP, a

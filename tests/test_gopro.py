@@ -83,7 +83,9 @@ class GoProTest(unittest.TestCase):
 		self.assertEqual((s['resolution'], s['fps'], s['lens'], s['colorspace']), ('1', '25', 'Linear', 'Standard'))
 		self.assertEqual(s['battery'], 85)
 		self.assertIn('Protune 5600K 1-50', s['goproPresets'])
-		self.assertIn('iso', s['unsupported'])
+		self.assertIn('tint', s['unsupported'])
+		self.assertNotIn('iso', s['unsupported'])
+		self.assertEqual((s['iso'], s['shutter'], s['wb']), ('Auto', 'Auto', 'Auto'))
 		stats = r.mock('stats')
 		self.assertEqual(stats['settings']['59'], 0, 'auto power-off should be set to never')
 		self.assertIsNotNone(stats['clock'], 'its clock should be set')
@@ -128,11 +130,66 @@ class GoProTest(unittest.TestCase):
 	def test_what_a_gopro_lacks_is_refused_and_skipped_by_the_global_row(self):
 		r = self.rig()
 		self.online(r)
-		r.manager.set_param(r.id, 'iso', '800')
+		r.manager.set_param(r.id, 'tint', '10')
 		self.assertTrue(wait(lambda: 'not available on a GoPro' in (r.state()['error'] or '')))
-		self.assertEqual(r.manager.set_global('iso', '800'), {})
+		self.assertEqual(r.manager.set_global('tint', '10'), {})
 		self.assertEqual(r.manager.set_global('lens', '24'), {})
 		self.assertIn(r.id, r.manager.set_global('fps', '24'))
+
+	def test_iso_shutter_and_white_balance(self):
+		r = self.rig()
+		self.online(r)
+		stats = lambda: r.mock('stats')['settings']
+		self.assertEqual(r.manager.set_param(r.id, 'iso', '640'), 800)   # nearest, by stops
+		self.assertTrue(wait(lambda: r.state()['iso'] == 800), r.state())
+		self.assertEqual((stats()['102'], stats()['13']), (4, 4), 'ISO min and max both 800')
+		self.assertEqual(r.manager.set_param(r.id, 'shutter', '180°'), '1/50')   # at 25 fps
+		self.assertTrue(wait(lambda: r.state()['shutter'] == '1/50'), r.state())
+		self.assertEqual(r.manager.set_param(r.id, 'wb', '5600'), 5500)
+		self.assertTrue(wait(lambda: r.state()['wb'] == 5500), r.state())
+		r.manager.auto_wb([r.id])
+		self.assertTrue(wait(lambda: r.state()['wb'] == 'Auto'), r.state())
+		self.assertIsNone(r.state()['error'])
+
+	def test_the_shutter_angle_survives_a_frame_rate_change(self):
+		r = self.rig()
+		self.online(r)
+		r.manager.set_param(r.id, 'shutter', '1/50')   # 180 degrees at 25 fps
+		self.assertTrue(wait(lambda: r.state()['shutter'] == '1/50'))
+		r.manager.set_param(r.id, 'fps', '30')
+		self.assertTrue(wait(lambda: (r.state()['fps'], r.state()['shutter']) == ('30', '1/60')), r.state())
+		r.manager.set_param(r.id, 'resolution', '9')
+		self.assertTrue(wait(lambda: (r.state()['resolution'], r.state()['shutter']) == ('9', '1/60')), r.state())
+		self.assertIsNone(r.state()['error'])
+
+	def test_iso_goes_down_from_a_range(self):
+		r = self.rig()
+		self.online(r)
+		with r.cam.lock:
+			r.cam.settings[102], r.cam.settings[13] = 1, 0   # 1600-6400
+		self.assertTrue(wait(lambda: r.state()['iso'] == '1600-6400'), r.state()['iso'])
+		r.manager.set_param(r.id, 'iso', '400')
+		self.assertTrue(wait(lambda: r.state()['iso'] == 400), r.state()['error'])
+
+	def test_the_global_row_snaps_exposure_for_a_gopro(self):
+		r = self.rig()
+		self.online(r)
+		self.assertEqual(r.manager.set_global('wb', '5600'), {r.id: 5500})
+		# at 25 fps a GoPro has no 1/48 (only fractions of a frame): 1/50
+		self.assertEqual(r.manager.set_global('shutter', '1/48'), {r.id: '1/50'})
+		self.assertTrue(wait(lambda: (r.state()['wb'], r.state()['shutter']) == (5500, '1/50')), r.state())
+		self.assertIn('1/100', r.state()['shutterOptions'])
+		self.assertNotIn('1/60', r.state()['shutterOptions'])
+
+	def test_a_refused_shutter_falls_back_on_what_the_camera_offers(self):
+		from lucam import gopro
+		r = self.rig()
+		self.online(r)
+		w = r.manager._worker(r.id)
+		# 1/24 at 25 fps: the camera refuses it and offers Auto and 1/50
+		w._send_setting(gopro.S_SHUTTER, 3, gopro.SHUTTERS,
+						retry=lambda offered: gopro._nearest(gopro.SHUTTERS, '1/24', 25, offered))
+		self.assertEqual(r.mock('stats')['settings']['145'], 7)
 
 	def test_a_preset_is_switched(self):
 		r = self.rig()
