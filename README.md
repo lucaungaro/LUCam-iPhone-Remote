@@ -351,7 +351,18 @@ and why (wrong password, network not seen, unsupported network type...);
   auto power-off is set to never.
 
 A GoPro pushes nothing over Wi-Fi: its state is read every second (or as slowly
-as it asks). No live view for GoPros yet.
+as it asks).
+
+**Live view.** *Open live view* in a GoPro's ⋯ menu works as for an iPhone (same
+viewer, through MediaMTX), with two differences:
+- A GoPro takes its livestream settings only over **Bluetooth**: starting a live
+  view runs `tools/gopro_live.py`, which needs the camera within Bluetooth range of
+  the Mac and Bluetooth allowed for the app the controller runs in (Terminal,
+  iTerm). It takes about 10 s before the stream starts over Wi-Fi.
+- The stream is 1080p, about 6 Mbit/s, and records nothing. The camera is in its
+  livestream mode meanwhile, so **REC ends the live view first**: the camera goes
+  back to video and records the take at its real format. Open the live view
+  again after the take.
 
 ## Network interfaces
 

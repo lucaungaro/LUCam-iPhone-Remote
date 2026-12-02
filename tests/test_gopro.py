@@ -17,11 +17,49 @@ sys.path.insert(0, os.path.join(ROOT, 'python'))
 sys.path.insert(0, os.path.join(ROOT, 'tools'))
 
 import mock_gopro  # noqa: E402
-from lucam import CameraManager  # noqa: E402
+from lucam import CameraManager, gopro  # noqa: E402
 from lucam.gopro import GoProWorker  # noqa: E402
 
 # Shorter than on set, so the suite runs quickly.
-FAST = {'REC_GRACE': 0.3, 'REC_CONFIRM': 1.0, 'LOST_WHILE_RECORDING': 1.0, 'RETRY_OFFLINE': 0.3, 'POLL': 0.2}
+FAST = {'REC_GRACE': 0.3, 'REC_CONFIRM': 1.0, 'LOST_WHILE_RECORDING': 1.0, 'RETRY_OFFLINE': 0.3, 'POLL': 0.2,
+		'LIVE_START_GRACE': 1.0, 'LIVE_SETUP_TIMEOUT': 10.0, 'LIVE_READY_WAIT': 2.0}
+
+# Stands in for tools/gopro_live.py: what its Bluetooth setup does, on the simulator.
+FAKE_LIVE_HELPER = '''
+import json, os, sys, urllib.request
+url = sys.argv[sys.argv.index('--url') + 1]
+if os.environ.get('MOCK_LIVE_FAIL'):
+	print('some SDK noise')
+	print(json.dumps({'ok': False, 'error': os.environ['MOCK_LIVE_FAIL']}))
+	sys.exit(1)
+port = os.environ['MOCK_GOPRO_PORT']
+if not os.environ.get('MOCK_LIVE_NO_MODE'):   # else: says ready, but the camera stays in video
+	urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:%s/mock/livestream' % port, b'{}', method='POST'))
+busy = os.environ.get('MOCK_LIVE_BUSY')
+if busy:   # then answers 503 for a while
+	urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:%s/mock/set' % port,
+		json.dumps({'busy': int(busy)}).encode(), method='POST'))
+with open(os.environ['MOCK_LIVE_URL'], 'w') as f:
+	f.write(url)
+print(json.dumps({'ok': True}))
+'''
+
+
+class FakeLiveServer:
+	"""MediaMTX: every path it is asked about is receiving."""
+
+	def __init__(self):
+		self.bytes = 0
+
+	def ensure_running(self):
+		pass
+
+	def paths(self):
+		self.bytes += 100000
+		return {'live/' + k: {'ready': True, 'tracks': ['H264'], 'bytes': self.bytes} for k in self.ids}
+
+	def stop(self):
+		pass
 
 
 def wait(cond, timeout=6.0):
@@ -45,6 +83,28 @@ class Rig:
 		self.manager = CameraManager(config_path=config_path, autosave=False)
 		self.manager.notify = False
 		self.id = self.manager.add_gopro('http://127.0.0.1:{}'.format(self.port), password, letter='g')
+
+	def fake_live(self, fail=None, **env):
+		"""The Bluetooth helper and MediaMTX replaced by stand-ins."""
+		folder = tempfile.mkdtemp()
+		helper = os.path.join(folder, 'live_helper.py')
+		with open(helper, 'w') as f:
+			f.write(FAKE_LIVE_HELPER)
+		saved = (gopro.SDK_PYTHON, gopro.LIVE_HELPER, dict(os.environ))
+		gopro.SDK_PYTHON, gopro.LIVE_HELPER = sys.executable, helper
+		os.environ.update(MOCK_GOPRO_PORT=str(self.port), MOCK_LIVE_URL=os.path.join(folder, 'url'))
+		if fail:
+			os.environ['MOCK_LIVE_FAIL'] = fail
+		os.environ.update({'MOCK_LIVE_' + k.upper(): str(v) for k, v in env.items()})
+		self.manager.live = FakeLiveServer()
+		self.manager.live.ids = [self.id]
+		self.url_file = os.environ['MOCK_LIVE_URL']
+
+		def restore():
+			gopro.SDK_PYTHON, gopro.LIVE_HELPER = saved[0], saved[1]
+			os.environ.clear()
+			os.environ.update(saved[2])
+		return restore
 
 	def close(self):
 		self.manager.shutdown()
@@ -276,6 +336,95 @@ class GoProTest(unittest.TestCase):
 		self.assertTrue(wait(lambda: r.state()['error'] and '401' in r.state()['error'] or 'unauthorized' in (r.state()['error'] or '')),
 						r.state()['error'])
 		self.assertFalse(r.state()['online'])
+
+	def live_rig(self, fail=None, **env):
+		r = self.rig()
+		self.addCleanup(r.fake_live(fail, **env))
+		self.online(r)
+		return r
+
+	def test_live_view_streams_without_recording_and_stops(self):
+		r = self.live_rig()
+		r.manager.stream([r.id], True)
+		self.assertTrue(wait(lambda: r.state()['streaming'] == 'Streaming'), r.log())
+		s = r.state()
+		self.assertTrue(s['liveOurs'])
+		self.assertEqual(s['livePath'], 'live/' + r.id)
+		with open(r.url_file) as f:
+			self.assertTrue(f.read().endswith(':1935/live/' + r.id))
+		self.assertTrue(wait(lambda: r.state()['streamBitrate'] > 0))
+		time.sleep(0.5)
+		self.assertFalse(r.state()['recording'], 'a livestream is not a take')
+		self.assertIsNone(r.state()['goproNotVideo'])
+		stats = r.mock('stats')
+		self.assertEqual((stats['streams'], stats['takes'], stats['status']['96'], stats['status']['8']), (1, 0, 1006, 1))
+		time.sleep(GoProWorker.LIVE_START_GRACE + 0.3)
+		self.assertTrue(r.state()['liveOurs'], 'still live past the start: ' + r.log())
+		r.manager.stream([r.id], False)
+		self.assertTrue(wait(lambda: r.state()['streaming'] == 'Idle' and not r.state()['liveOurs']))
+		stats = r.mock('stats')
+		self.assertEqual((stats['status']['10'], stats['status']['96']), (0, 1000))
+		self.assertIn('live view stopped', r.log())
+
+	def test_rec_ends_the_live_view_and_records_a_real_take(self):
+		r = self.live_rig()
+		r.manager.stream([r.id], True)
+		self.assertTrue(wait(lambda: r.state()['streaming'] == 'Streaming'), r.log())
+		r.manager.record([r.id], True)
+		self.assertTrue(wait(lambda: r.state()['recording'] and not r.state()['recordPending']), r.log())
+		stats = r.mock('stats')
+		self.assertEqual((stats['takes'], stats['status']['96'], stats['status']['10']), (1, 1000, 1))
+		self.assertFalse(r.state()['liveOurs'])
+		time.sleep(0.5)
+		self.assertTrue(r.state()['recording'])
+		self.assertNotIn('ALERT', r.log())
+		r.manager.record([r.id], False)
+		self.assertTrue(wait(lambda: not r.state()['recording'] and not r.state()['recordPending']))
+
+	def test_a_live_view_ended_on_the_camera_is_noticed(self):
+		r = self.live_rig()
+		r.manager.stream([r.id], True)
+		self.assertTrue(wait(lambda: r.state()['streaming'] == 'Streaming'), r.log())
+		r.mock('stop')
+		self.assertTrue(wait(lambda: not r.state()['liveOurs']), r.log())
+		self.assertIn('live view ended on the camera', r.log())
+		self.assertFalse(r.manager._worker(r.id).live_mode)
+
+	def test_a_live_view_stopped_before_it_streams_leaves_the_livestream_mode(self):
+		r = self.live_rig()
+		w = r.manager._worker(r.id)
+		r.mock('livestream')   # set up over Bluetooth, not started
+		w.live_mode = True
+		w.exit_live()
+		stats = r.mock('stats')
+		self.assertEqual((stats['status']['96'], stats['takes']), (1000, 0))
+
+	def test_a_busy_camera_after_the_setup_still_starts(self):
+		r = self.live_rig(busy=4)
+		r.manager.stream([r.id], True)
+		self.assertTrue(wait(lambda: r.state()['streaming'] == 'Streaming'), r.log())
+		self.assertEqual(r.mock('stats')['streams'], 1)
+		self.assertNotIn('offline', r.log())
+
+	def test_no_start_when_the_camera_stays_in_video(self):
+		r = self.live_rig(no_mode=1)
+		r.manager.stream([r.id], True)
+		self.assertTrue(wait(lambda: 'did not switch to its livestream mode' in (r.state()['error'] or '')), r.log())
+		time.sleep(0.5)
+		stats = r.mock('stats')
+		self.assertEqual((stats['takes'], stats['streams'], stats['status']['10']), (0, 0, 0), 'nothing recorded')
+		s = r.state()
+		self.assertFalse(s['liveOurs'] or s['recording'])
+		self.assertFalse(r.manager._worker(r.id).live_mode)
+
+	def test_a_failed_bluetooth_setup_is_reported(self):
+		r = self.live_rig(fail='GoPro 0000 not found over Bluetooth')
+		r.manager.stream([r.id], True)
+		self.assertTrue(wait(lambda: 'not found over Bluetooth' in (r.state()['error'] or '')), r.log())
+		s = r.state()
+		self.assertFalse(s['liveOurs'])
+		self.assertEqual(s['streaming'], 'Idle')
+		self.assertFalse(r.manager._worker(r.id).live_mode)
 
 	def test_it_is_saved_and_loaded_back(self):
 		path = os.path.join(tempfile.mkdtemp(), 'cameras.json')

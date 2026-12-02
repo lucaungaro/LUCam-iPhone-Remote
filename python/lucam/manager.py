@@ -1836,7 +1836,8 @@ class CameraManager:
 							 'address': w.state['address'] if w.resolved else w.typed_address,
 							 'name': w.state['name'], 'active': w.state['active'],
 							 **(w.config() if getattr(w, 'kind', '') == 'gopro' else {}),
-							 **({'liveMode': True, 'savedFormat': w.saved_format} if w.live_mode else {}),
+							 **({'liveMode': True, 'savedFormat': w.saved_format}
+								if w.live_mode and getattr(w, 'kind', '') != 'gopro' else {}),
 							 **({'focusLocked': True, 'focusHold': w.focus_hold} if w.focus_locked else {}),
 						 **({'wbHold': w.wb_hold} if w.wb_hold else {})}
 							for w in self.workers.values()],

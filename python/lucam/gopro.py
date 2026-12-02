@@ -13,6 +13,13 @@ Open GoPro HTTP API:
     GET /gopro/camera/keep_alive                    keep it from going to sleep
     GET /gopro/camera/set_date_time?date=..&time=.. its clock (its clips' timecode)
 
+Live view: a GoPro takes its livestream settings only over Bluetooth. The worker
+runs tools/gopro_live.py (in the SDK's environment) to point the camera's
+livestream at LUCam's MediaMTX, which puts the camera in its livestream mode,
+then starts it over Wi-Fi (shutter start), like the iPhones' RTMP live view. The
+stream records nothing (the camera shows "busy", not "encoding"); a REC first ends the live view (the camera goes back to
+video by itself), so the take records at its real format.
+
 A GoPro pushes nothing over Wi-Fi, so it is polled, at the pace it asks for. The
 API has no ISO, shutter, white balance or exposure: those live in the camera's
 Protune settings, saved in its presets, which can be listed and switched from here.
@@ -23,12 +30,15 @@ rate and profile.
 """
 
 import base64
+import json
+import os
 import queue
+import subprocess
 import threading
 import time
 import urllib.parse
 
-from . import api
+from . import api, livestream
 
 # Setting and status numbers (Open GoPro, HERO12/13 Black).
 S_RESOLUTION, S_FPS, S_AUTO_OFF, S_LENS, S_BITRATE, S_PROFILE = 2, 3, 59, 121, 182, 184
@@ -84,6 +94,10 @@ PRESET_TITLES = {0: 'Activity', 1: 'Standard', 2: 'Cinematic', 3: 'Photo', 4: 'L
 				 74: 'Extended Battery', 75: 'Longest Battery', 79: 'Full Frame', 82: 'Standard Quality',
 				 83: 'Basic Quality', 93: 'Highest Quality'}
 VIDEO_GROUP = 1000
+LIVE_GROUP = 1006         # its livestream mode (preset group)
+ST_PRESET_GROUP = 96
+LIVE_HELPER = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'tools', 'gopro_live.py')
+SDK_PYTHON = os.path.expanduser('~/.lucam/gopro-venv/bin/python')
 
 # What a GoPro row cannot show or set (keys as in the panel's 'unsupported' list).
 UNSUPPORTED = ['tint', 'iris', 'focus', 'reel', 'autofocus', 'displaylut', 'cleanfeed']
@@ -201,8 +215,12 @@ class GoProWorker(threading.Thread):
 	REC_GRACE = 3.0        # s after REC during which 'not recording' is not an alarm
 	LOST_WHILE_RECORDING = 10.0
 	LOW_BATTERY = 10       # % for the low-battery alarm
+	LIVE_SETUP_TIMEOUT = 160.0  # s for the Bluetooth part (the helper tries 3 times, 40-50 s each)
+	LIVE_START_GRACE = 10.0     # s after the start during which "not streaming" is not the end
+	LIVE_READY_WAIT = 10.0      # s for the camera to show its livestream mode and take the start
 
-	# An iPhone worker's attributes the manager reads; a GoPro has none of these features.
+	# An iPhone worker's attributes the manager reads. live_mode is True while a
+	# GoPro's live view runs (or starts): REC then ends it first.
 	live_mode = False
 	saved_format = None
 	focus_locked = False
@@ -229,6 +247,11 @@ class GoProWorker(threading.Thread):
 		self._alarmed = set()
 		self._next_poll = self._next_alive = 0.0
 		self._timings = []
+		self._serial = None
+		self._live_proc = None      # the Bluetooth helper while a live view starts
+		self._live_lock = threading.Lock()
+		self._live_started = 0.0
+		self._live_bytes = None     # (time, bytes received by MediaMTX), for the bit rate
 		self.state = {
 			'id': cam_id, 'kind': 'gopro', 'name': name, 'address': self.client.address, 'active': bool(active),
 			'online': False, 'connecting': True, 'error': None, 'errorTime': 0,
@@ -244,7 +267,7 @@ class GoProWorker(threading.Thread):
 			'battery': None, 'remaining': None, 'overheating': False, 'cold': False,
 			'goproPresets': [], 'goproPreset': None, 'goproNotVideo': None, 'goproEasy': False,
 			'displayLuts': {}, 'cleanFeeds': {}, 'focusControllable': False, 'irisControllable': False,
-			'streaming': None, 'liveOurs': False, 'livePath': None, 'liveWarning': None,
+			'streaming': None, 'streamBitrate': 0, 'liveOurs': False, 'livePath': None, 'liveWarning': None,
 			'unsupported': list(UNSUPPORTED), 'lastSeen': 0,
 		}
 		self.client.on_request = self._timing
@@ -300,7 +323,33 @@ class GoProWorker(threading.Thread):
 		pass
 
 	def exit_live(self):
-		pass
+		"""End the live view (also called by the manager before a REC, from its own
+		thread): stop the stream; the camera goes back to video by itself."""
+		with self._live_lock:
+			proc, self._live_proc = self._live_proc, None
+			was_live = self.live_mode
+			self.live_mode = False
+		if proc and proc.poll() is None:
+			proc.kill()   # still setting up over Bluetooth
+		if not was_live:
+			return
+		self._update(streaming='Idle', liveOurs=False, liveWarning=None, streamBitrate=0)
+		try:
+			status = (self.client.get('/gopro/camera/state') or {}).get('status') or {}
+			if status.get(str(ST_PRESET_GROUP)) == LIVE_GROUP and status.get(str(ST_BUSY)):
+				self.client.get('/gopro/camera/shutter/stop')   # streaming: a stop goes back to video
+			for i in range(20):
+				status = (self.client.get('/gopro/camera/state') or {}).get('status') or {}
+				if status.get(str(ST_PRESET_GROUP)) != LIVE_GROUP:
+					break
+				if i % 4 == 3 or not status.get(str(ST_BUSY)):   # set up but not streaming (or no stop yet)
+					self.client.get('/gopro/camera/presets/set_group', id=VIDEO_GROUP)
+				time.sleep(0.25)
+			else:
+				raise api.ApiError(0, 'the camera stayed in its livestream mode')
+		finally:
+			self._next_poll = 0.0
+		self.manager._log('{}: live view stopped'.format(self._label()))
 
 	def config(self):
 		"""What cameras.json keeps for this camera."""
@@ -341,6 +390,7 @@ class GoProWorker(threading.Thread):
 			if e.status == 0:
 				raise
 		model = info.get('model_name') or info.get('modelName') or 'GoPro'
+		self._serial = info.get('serial_number') or info.get('serialNumber') or self._serial
 		upd = {'product': model, 'software': info.get('firmware_version') or info.get('firmwareVersion') or '',
 			   'deviceName': info.get('ap_ssid') or info.get('serial_number') or ''}
 		if not self.state['name']:
@@ -402,6 +452,9 @@ class GoProWorker(threading.Thread):
 				self._connect()
 			st = self.client.get('/gopro/camera/state') or {}
 		except api.ApiError as e:
+			if e.status == 503 and self.state['online']:
+				self._next_poll = now + 0.5   # there, but busy (just after a Bluetooth command)
+				return
 			# The camera now and then drops a kept-alive connection: one failed read
 			# is retried at once before calling it offline.
 			if self.state['online'] and not self._retried:
@@ -463,6 +516,10 @@ class GoProWorker(threading.Thread):
 		# On a photo or time lapse preset, REC takes no video: the panel says so.
 		upd['goproNotVideo'] = self._other_presets.get(active) if upd['goproPreset'] is None else None
 		rec = bool(g(status, ST_ENCODING))
+		if self.live_mode:   # the camera "records" its livestream: not a take
+			upd.update(self._live_status(g(status, ST_PRESET_GROUP)))
+			upd['goproNotVideo'] = None
+			rec = False
 		dur = g(status, ST_DURATION)
 		upd['timecode'] = '{:02d}:{:02d}:{:02d}'.format(dur // 3600, dur // 60 % 60, dur % 60) if rec and dur else None
 		if remaining is not None:
@@ -549,12 +606,141 @@ class GoProWorker(threading.Thread):
 				self._next_poll = 0.0
 			elif kind == 'stream':
 				if args and args[0]:
-					raise ValueError('no live view for GoPros yet')
+					self._start_live()
+				else:
+					self.exit_live()
+			elif kind == 'live_ready':
+				self._live_ready(*args)
 			# the others: nothing to do on a GoPro
 		except api.ApiError as e:
-			self._error('{} failed ({})'.format(kind if kind != 'set' else 'set ' + args[0], e))
+			self._error('{} failed ({})'.format(self._what(kind, args), e))
 		except (ValueError, TypeError) as e:
-			self._error('{}: {}'.format(kind if kind != 'set' else 'set ' + args[0], e))
+			self._error('{}: {}'.format(self._what(kind, args), e))
+
+	@staticmethod
+	def _what(kind, args):
+		if kind == 'set':
+			return 'set ' + args[0]
+		return {'stream': 'live view', 'live_ready': 'live view'}.get(kind, kind)
+
+	# --- live view ------------------------------------------------------------------
+
+	def _start_live(self):
+		"""Set the livestream up over Bluetooth (in a helper process, as it takes a
+		while); _live_ready starts it once that is done."""
+		if self.live_mode:
+			return
+		if self.state['recording']:
+			raise ValueError('not while it records')
+		if not self.state['online']:
+			raise ValueError('the camera is offline')
+		if not self._serial:
+			raise ValueError('its serial number is unknown (reconnect it)')
+		if not os.path.exists(SDK_PYTHON):
+			raise ValueError('GoPro tools not installed: run tools/gopro_setup.py once')
+		try:
+			self.manager.live.ensure_running()
+		except RuntimeError as e:
+			raise api.ApiError(0, str(e))
+		cam_id = self.state['id']
+		url = 'rtmp://{}:{}/live/{}'.format(self.manager.live_address_for(self.client.host), livestream.RTMP_PORT, cam_id)
+		proc = subprocess.Popen([SDK_PYTHON, os.path.normpath(LIVE_HELPER), '--identifier', str(self._serial)[-4:],
+								 '--url', url], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+								stderr=subprocess.STDOUT, universal_newlines=True)
+		with self._live_lock:
+			self._live_proc, self.live_mode = proc, True
+		self._update(liveOurs=True, livePath='live/' + cam_id, streaming='Bluetooth setup', liveWarning=None,
+					 streamBitrate=0)
+		self.manager._log('{}: live view: setting up its stream over Bluetooth'.format(self._label()))
+
+		def wait():
+			try:
+				out = proc.communicate(timeout=self.LIVE_SETUP_TIMEOUT)[0] or ''
+			except subprocess.TimeoutExpired:
+				proc.kill()
+				out = json.dumps({'ok': False, 'error': 'no answer over Bluetooth in {:.0f}s'.format(
+					self.LIVE_SETUP_TIMEOUT)})
+			result = None
+			for line in reversed(out.strip().splitlines()):
+				try:
+					result = json.loads(line)
+					break
+				except ValueError:
+					continue
+			if not isinstance(result, dict):
+				result = {'ok': False, 'error': (out.strip().splitlines() or ['the Bluetooth helper failed'])[-1]}
+			self.commands.put(('live_ready', proc, result))
+
+		threading.Thread(target=wait, name='lucam-gopro-live', daemon=True).start()
+
+	def _live_ready(self, proc, result):
+		with self._live_lock:
+			if self._live_proc is not proc:
+				return   # stopped meanwhile (or REC)
+			self._live_proc = None
+		if not result.get('ok'):
+			with self._live_lock:
+				self.live_mode = False
+			self._update(liveOurs=False, livePath=None, streaming='Idle')
+			raise ValueError(result.get('error') or 'Bluetooth setup failed')
+		try:
+			# Right after the Bluetooth setup the camera answers 503 for a few seconds
+			# ("Unable to establish communication with settings controller").
+			end = time.monotonic() + self.LIVE_READY_WAIT
+			while True:   # its livestream mode, ready
+				status = (self._busy_retry(end, '/gopro/camera/state') or {}).get('status') or {}
+				if status.get(str(ST_PRESET_GROUP)) == LIVE_GROUP:
+					break
+				if time.monotonic() > end:
+					# Never a start outside the livestream mode: it would record a take.
+					raise ValueError('the camera did not switch to its livestream mode (Bluetooth said: {})'.format(
+						', '.join(result.get('statuses') or []) or 'ready'))
+				time.sleep(0.25)
+			self._busy_retry(time.monotonic() + self.LIVE_READY_WAIT, '/gopro/camera/shutter/start')
+		except (api.ApiError, ValueError):
+			try:
+				self.exit_live()   # back to video, live view off
+			except api.ApiError:
+				pass
+			self._update(livePath=None)
+			raise
+		self._live_started = time.monotonic()
+		self._live_bytes = None
+		self._update(streaming='Connecting')
+		self._next_poll = 0.0
+		self.manager._log('{}: live view started (Bluetooth: {}, attempt {})'.format(
+			self._label(), ', '.join(result.get('statuses') or []) or 'ready', result.get('attempt', 1)))
+
+	def _busy_retry(self, until, path):
+		"""GET path, again while the camera answers 503 (busy), until `until`."""
+		while True:
+			try:
+				return self.client.get(path)
+			except api.ApiError as e:
+				if e.status != 503 or time.monotonic() > until:
+					raise
+			time.sleep(0.5)
+
+	def _live_status(self, group):
+		"""While live: the stream's state from MediaMTX, or the end of it (the
+		camera leaves its livestream mode when the stream stops)."""
+		if self._live_proc is not None:
+			return {}   # still setting up
+		now = time.monotonic()
+		if group != LIVE_GROUP:
+			if now - self._live_started < self.LIVE_START_GRACE:
+				return {}
+			with self._live_lock:
+				self.live_mode = False
+			self.manager._log('{}: live view ended on the camera'.format(self._label()))
+			return {'streaming': 'Idle', 'liveOurs': False, 'streamBitrate': 0}
+		path = self.manager.live.paths().get('live/' + self.state['id']) or {}
+		upd = {'streaming': 'Streaming' if path.get('ready') else 'Connecting'}
+		received = path.get('bytes') or 0
+		if self._live_bytes and received >= self._live_bytes[1] and now > self._live_bytes[0]:
+			upd['streamBitrate'] = int((received - self._live_bytes[1]) * 8 / (now - self._live_bytes[0]))
+		self._live_bytes = (now, received)
+		return upd
 
 	def _set(self, param, value):
 		c = self.client

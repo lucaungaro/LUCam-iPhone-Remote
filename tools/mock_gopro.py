@@ -12,6 +12,8 @@ Add it to a running controller:
 
 For tests it can be made to misbehave: POST /mock/stop (stops recording by
 itself), /mock/start (REC on the camera), /mock/set {"battery": 5, "overheating": 1, "deaf": true}.
+/mock/livestream does what a livestream setup over Bluetooth does: livestream mode,
+ready; a REC then streams instead of recording, and a STOP goes back to video.
 """
 
 import argparse
@@ -36,7 +38,9 @@ class GoPro:
 		self.lock = threading.Lock()
 		self.settings = {2: 1, 3: 9, 59: 4, 121: 4, 182: 1, 184: 0, 175: 1, 134: 1,
 						 102: 9, 13: 9, 145: 0, 115: 0}   # ISO min/max Auto, shutter Auto, WB Auto   # 4K, 25, auto-off 5 min, Linear, High, Standard, Pro controls
-		self.status = {6: 0, 8: 0, 10: 0, 13: 0, 35: 7200, 60: 1000, 70: 85, 82: 1, 85: 0, 97: 0}
+		self.status = {6: 0, 8: 0, 10: 0, 13: 0, 35: 7200, 60: 1000, 70: 85, 82: 1, 85: 0, 96: 1000, 97: 0}
+		self.takes = self.streams = 0
+		self.busy = 0   # the next requests answered 503 (as just after a Bluetooth command)
 		self.rec_start = 0.0
 		self.deaf = False
 		self.clock = None
@@ -73,8 +77,12 @@ def make_handler(cam, verbose):
 			body = json.loads(self.rfile.read(n) or b'{}')
 			what = self.path[len('/mock/'):]
 			with cam.lock:
-				if what == 'stop':
+				if what == 'stop':   # stops by itself (a take, or a livestream)
 					cam.status[10] = 0
+					if cam.status[96] == 1006 and cam.status[8]:
+						cam.status[8], cam.status[96] = 0, 1000
+				elif what == 'livestream':
+					cam.status[96], cam.status[10] = 1006, 0
 				elif what == 'start':   # REC on the camera itself
 					cam.status[10], cam.rec_start = 1, time.time()
 				elif what == 'set':
@@ -83,10 +91,13 @@ def make_handler(cam, verbose):
 							cam.deaf = bool(v)
 						elif k == 'battery':
 							cam.status[70] = int(v)
+						elif k == 'busy':
+							cam.busy = int(v)
 						elif k == 'overheating':
 							cam.status[6] = int(v)
 				elif what == 'stats':
-					return self._send(200, {'requests': cam.requests, 'clock': cam.clock,
+					return self._send(200, {'requests': cam.requests, 'clock': cam.clock, 'takes': cam.takes,
+											'streams': cam.streams,
 											'settings': cam.settings, 'status': cam.status})
 			self._send(200, {})
 
@@ -103,6 +114,13 @@ def make_handler(cam, verbose):
 			p = url.path
 			with cam.lock:
 				cam.requests += 1
+				if cam.busy > 0:
+					cam.busy -= 1
+					busy = True
+				else:
+					busy = False
+			if busy:
+				return self._send(503, {'err_msg': 'Unable to establish comminucation with settings controller'})
 			if p == '/gopro/camera/state':
 				return self._send(200, cam.state())
 			if p == '/gopro/camera/info':
@@ -114,6 +132,16 @@ def make_handler(cam, verbose):
 				with cam.lock:
 					if p.endswith('start') and not cam.status[10]:
 						cam.rec_start = time.time()
+						if cam.status[96] == 1006:
+							cam.streams += 1
+						else:
+							cam.takes += 1
+					elif p.endswith('stop') and cam.status[96] == 1006 and cam.status[8]:
+						cam.status[8], cam.status[96] = 0, 1000   # as a HERO13: the end of a livestream -> video
+						return self._send(200, {})
+					if cam.status[96] == 1006:   # as a HERO13: streaming shows busy, not encoding
+						cam.status[8] = 1 if p.endswith('start') else 0
+						return self._send(200, {})
 					cam.status[10] = 1 if p.endswith('start') else 0
 					cam.status[13] = 0
 				return self._send(200, {})
@@ -153,6 +181,11 @@ def make_handler(cam, verbose):
 			if p == '/gopro/camera/presets/load':
 				with cam.lock:
 					cam.status[97] = int(q['id'])
+				return self._send(200, {})
+			if p == '/gopro/camera/presets/set_group':
+				with cam.lock:
+					if int(q['id']) != 1006:   # as a HERO13: livestream mode only through Bluetooth
+						cam.status[96] = int(q['id'])
 				return self._send(200, {})
 			if p == '/gopro/camera/set_date_time':
 				with cam.lock:
