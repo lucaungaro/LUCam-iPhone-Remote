@@ -466,13 +466,22 @@ is applied when it is restored.
 ## Recording format
 
 Each camera row has a **Format** cell (for example "ProRes 422 HQ · 4K ·
-Film"). Click it to choose the **resolution**, **codec** and **colour space**
+Apple Log"). Click it to choose the **resolution**, **codec** and **colour space**
 from the lists the phone reports for its model. FPS has its own column. Format
 changes are per camera; there is no global format.
 
 The app calls colour space "dynamic range": `/system/dynamicRange`, with
 options from `/system/supportedDynamicRanges`. These aren't in Blackmagic's
-REST document. An iPhone 15 Pro offers Video, Extended Video, Film and HLG.
+REST document, and the names differ from the phone's; LUCam shows the phone's:
+Video is Rec. 709, HLG is Rec.2020 HDR, Extended Video is P3 D65 and Film is
+Apple Log. Apple Log and Apple Log 2 (iPhone 17 Pro) are both "Film": the API
+can't tell them apart, and setting Apple Log gives whichever was last picked on
+the phone, so choose between the two on the phone itself.
+
+The phone's **HDR Video** switch isn't in the API either, so the controller
+can't set it. When the colour space changes in the format panel, LUCam reminds
+you to turn it on (Rec.2020 HDR, Apple Log) or off (Rec. 709, P3 D65) on the
+phone: a line in the panel, then a message after Apply.
 All four stream fine with H.264, so live mode leaves colour space alone. It
 still saves and restores it with the rest of the format.
 

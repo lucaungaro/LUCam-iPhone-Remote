@@ -278,10 +278,10 @@ function act(path, body) { return api(path, body || {}).catch(e => toast(e.messa
 
 // ---------------------------------------------------------------- helpers
 const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = text; return n; };
-function toast(msg, kind) {
+function toast(msg, kind, ms) {
 	const t = el('div', 'toast' + (kind ? ' ' + kind : ''), msg);
 	document.getElementById('toasts').appendChild(t);
-	setTimeout(() => t.remove(), 5000);
+	setTimeout(() => t.remove(), ms || 5000);
 }
 const fmt = v => v === null || v === undefined || v === '' ? '' : String(v);
 const same = (a, b) => String(a).replace(/[°\s]/g, '').toLowerCase() === String(b).replace(/[°\s]/g, '').toLowerCase();
@@ -906,6 +906,21 @@ function resolutionName(cam, value) {
 function goproMode(cam) {
 	return (cam.goproModes || []).find(m => m.value === cam.goproMode);
 }
+// The app's API calls the iPhone's colour space "dynamic range", with names of its
+// own (checked on an iPhone 17 Pro, Blackmagic Camera 3.5). "Film" is Apple Log:
+// Apple Log or Apple Log 2, whichever was last picked on the phone.
+const COLOUR_SPACES = { 'Video': 'Rec. 709', 'HLG': 'Rec.2020 HDR', 'Extended Video': 'P3 D65', 'Film': 'Apple Log' };
+// The app's "HDR Video" switch isn't in its API: LUCam can only remind to set it
+// on the phone, on for the HDR colour spaces and off for the others.
+const HDR_COLOUR_SPACES = new Set(['HLG', 'Film']);
+function hdrVideoReminder(value) {
+	return 'Turn HDR Video ' + (HDR_COLOUR_SPACES.has(value) ? 'ON' : 'OFF') + ' on the phone for '
+		+ COLOUR_SPACES[value] + ' (the controller can\'t set it).';
+}
+function colourSpaceName(cam, value) {
+	return cam.kind === 'gopro' ? value : COLOUR_SPACES[value] || value;
+}
+
 function formatLabel(cam) {
 	const mode = cam.kind === 'gopro' ? goproMode(cam) : null;
 	if (mode && mode.group === 'Photo')   // a REC there takes no video
@@ -921,7 +936,7 @@ function formatLabel(cam) {
 		return [name, ...fmt].filter(Boolean).join(' · ');
 	}
 	if (!cam.codec) return '';
-	return [codecName(cam, cam.codec), resolutionName(cam, cam.resolution), cam.colorspace].filter(Boolean).join(' · ');
+	return [codecName(cam, cam.codec), resolutionName(cam, cam.resolution), colourSpaceName(cam, cam.colorspace)].filter(Boolean).join(' · ');
 }
 
 // Recording format editor: resolution first (it decides which codecs exist).
@@ -994,9 +1009,23 @@ function showFormatPanel(anchor, cam) {
 		// the camera's codec list depends on resolution; it is refreshed after applying
 		codecSel.disabled = resSel.value !== cam.resolution;
 	});
-	const csOptions = (cam.colorspaceOptions || []).map(v => ({ value: v, label: v }));
+	const csOrder = Object.keys(COLOUR_SPACES);   // in the phone's order
+	const csRank = v => (csOrder.indexOf(v) + 1) || csOrder.length + 1;
+	const csOptions = (cam.colorspaceOptions || []).slice().sort((a, b) => gp ? 0 : csRank(a) - csRank(b))
+		.map(v => ({ value: v, label: colourSpaceName(cam, v) }));
 	const csSel = csOptions.length ? mkSelect(gp ? 'Profile' : 'Colour space', csOptions, cam.colorspace) : null;
 	if (!csSel) p.append(el('div', 'hint', 'Colour space: not reported by this camera.'));
+	if (csSel && !gp) {
+		csSel.title = 'Apple Log is Apple Log or Apple Log 2, whichever was last picked on the phone';
+		const hdrHint = el('div', 'hint live');
+		const showHdr = () => {
+			hdrHint.hidden = csSel.value === cam.colorspace || !(csSel.value in COLOUR_SPACES);
+			hdrHint.textContent = hdrHint.hidden ? '' : hdrVideoReminder(csSel.value);
+		};
+		csSel.addEventListener('change', showHdr);
+		showHdr();
+		p.append(hdrHint);
+	}
 	if (cam.liveMode) p.append(el('div', 'hint live', 'In live view: changes are saved and applied when the live view stops or REC starts.'));
 	let modeHint = null;
 	if (modeSel) {
@@ -1028,6 +1057,8 @@ function showFormatPanel(anchor, cam) {
 		if (csSel && !csSel.disabled && csSel.value !== cam.colorspace) changes.push({ param: 'colorspace', value: csSel.value });
 		closeMenu();
 		for (const c of changes) await act(base, c);
+		const cs = changes.find(c => c.param === 'colorspace');
+		if (cs && !gp && cs.value in COLOUR_SPACES) toast((cam.name || cam.address) + ': ' + hdrVideoReminder(cs.value), '', 12000);
 	});
 	buttons.append(cancel, apply);
 	p.append(buttons);
